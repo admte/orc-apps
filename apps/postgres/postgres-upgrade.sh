@@ -1,9 +1,9 @@
 #!/bin/sh
-# A major upgrade of machine 1's cluster, in place, with pg_upgrade --link. Sourced by the
+# A major upgrade of the primary's cluster, in place, with pg_upgrade --link. Sourced by the
 # start phase, never executed; uses its helpers (start_private, stop_server, prepare_dir,
 # psql_local, pg_fail).
 #
-# When the stored cluster is an older major N than the one asked for (M), machine 1 runs,
+# When the stored cluster is an older major N than the one asked for (M), the primary runs,
 # with writes down throughout and each step logged:
 #
 #  1. Binaries: postgresql-N (to read the old cluster) and postgresql-M must both be
@@ -19,17 +19,22 @@
 #     restore point.
 #  5. initdb of M in primary/pgdata.next, same file system as primary/pgdata, matching the
 #     old cluster's encoding, locale and data checksums; the old postgresql.auto.conf
-#     (ALTER SYSTEM settings) is carried over.
+#     (ALTER SYSTEM settings) is carried over. The new cluster gets the file
+#     orc-upgraded-from: the old cluster's major, system identifier, timeline, end and
+#     timeline history. The server publishes it as the setting orc_postgres.upgraded_from,
+#     which is how a replica tells that the primary's new data is an upgrade of its own copy
+#     (pg_upgrade gives the new cluster a new system identifier and starts it on timeline 1,
+#     so nothing else relates the two).
 #  6. pg_upgrade --check, then pg_upgrade --link.
 #  7. The commit point: everything is synced and the journal becomes "N M linked".
 #  8. Swap by rename: pgdata -> pgdata.prev, pgdata.next -> pgdata; pgdata.prev is deleted
 #     (little space comes back: the data files live on in the new cluster), and so is the
 #     journal. Captures resume: the next one is the first restore point of the new major.
-#  9. The start goes on as ever: roles and replication slots are reconciled (pg_upgrade
-#     carries no physical slots), the extension updates pg_upgrade wrote are applied, and the
-#     server opens. The watcher then runs vacuumdb --all --analyze-in-stages, since an
-#     upgraded cluster starts with no planner statistics, and removes the old major's
-#     packages once no cluster on the machine uses them.
+#  9. The start goes on as ever: roles are reconciled, the extension updates pg_upgrade
+#     wrote are applied, and the server opens. pg_upgrade carries no replication slots: each
+#     replica creates its own as it copies the new data. The planner starts with no
+#     statistics until autovacuum's analyze, or an ANALYZE run by hand, gathers them; the
+#     old major's packages stay installed.
 #
 # Interrupted (power loss, a kill, a failed step), the next start reads the journal:
 #   - "building": nothing of the new cluster was ever started, so the old cluster is intact
@@ -41,9 +46,9 @@
 # The renames and the journal writes are each atomic and synced, so every interruption
 # leaves one of those two states and never a data directory that cannot be opened.
 #
-# A failed check or upgrade rolls back the same way and the writer keeps serving the old
-# major, warning every ten minutes that the upgrade did not happen and why; the next
-# restart tries again. A cluster of a NEWER major than the one asked for is refused: going
+# A failed check or upgrade rolls back the same way and the primary keeps serving the old
+# major, with a warning saying that the upgrade did not happen and why; the next restart
+# tries again. A cluster of a NEWER major than the one asked for is refused: going
 # back needs a dump and a restore.
 
 UPGRADE_MIN_FREE_MB=512
@@ -53,7 +58,8 @@ UPGRADE_PORT=50432
 
 # Points PG_BIN at major N. The start phase never installs anything: the install phase
 # adds the major of a cluster already on the machine, so a missing one means the data
-# arrived after install (copied from a peer of another major).
+# arrived after install (copied from a peer of another major). That is a setup error:
+# the start exits, and the data stays as it is.
 pg_use_major() {
 	pg_bin_for "$1"
 	[ -x "$PG_BIN/postgres" ] ||
@@ -92,11 +98,6 @@ upgrade_finish() {
 		mv "$PRIMARY_PGDATA.next" "$PRIMARY_PGDATA"
 		upgrade_sync "$PRIMARY_ROOT"
 	fi
-	# The planner has no statistics yet; the watcher analyzes once the server is open. The
-	# marker travels with the data, so a restore point taken before that finished analyzes
-	# again where it is restored.
-	: >"$PRIMARY_PGDATA/orc-analyze-pending"
-	chown "$PG_OS_USER:" "$PRIMARY_PGDATA/orc-analyze-pending"
 	rm -rf "$PRIMARY_PGDATA.prev"
 	rm -f "$UPGRADE_JOURNAL"
 	upgrade_sync "$PRIMARY_ROOT"
@@ -122,6 +123,17 @@ upgrade_resume() {
 		upgrade_roll_back
 		;;
 	esac
+}
+
+# The published form of where the cluster in $1 ends, run on its own (old) major while no
+# server runs on it: "MAJOR SYSID TLI LSN[,TLI SWITCHPOINT]..." (postgres-position.sh,
+# parse_upgraded_from). Empty when it cannot be read.
+upgrade_origin() {
+	pg_local_position "$1" || return 0
+	printf '%s %s %s %s' "$2" "$LOCAL_SYSID" "$LOCAL_TLI" "$LOCAL_LSN"
+	if [ -n "$LOCAL_HISTORY" ]; then
+		printf ',%s' "$(printf '%s\n' "$LOCAL_HISTORY" | tr '\n' ',' | sed 's/,$//')"
+	fi
 }
 
 # Upgrades the cluster in $PRIMARY_PGDATA from major $1 to $2. Returns 0 with the new
@@ -171,6 +183,8 @@ EOF
 		UPGRADE_FAILED="could not read the old cluster's encoding and locale (got '$locale'); only libc locales are carried over"
 		return 1
 	fi
+	# Read after the clean shutdown, so it is where the old data ends for good.
+	origin=$(upgrade_origin "$PRIMARY_PGDATA" "$from")
 	checksums=$(LC_ALL=C pg_as_postgres "$old_bin/pg_controldata" -D "$PRIMARY_PGDATA" 2>/dev/null |
 		sed -n 's/^Data page checksum version:[[:space:]]*//p')
 	if [ "${checksums:-0}" != 0 ]; then
@@ -198,6 +212,12 @@ EOF
 		sed '/^[[:space:]]*primary_conninfo[[:space:]]*=/d; /^[[:space:]]*primary_slot_name[[:space:]]*=/d' \
 			"$PRIMARY_PGDATA/postgresql.auto.conf" >"$PRIMARY_PGDATA.next/postgresql.auto.conf"
 		chown "$PG_OS_USER:" "$PRIMARY_PGDATA.next/postgresql.auto.conf"
+	fi
+	if [ -n "$origin" ]; then
+		printf '%s\n' "$origin" >"$PRIMARY_PGDATA.next/$UPGRADED_FROM_FILE"
+		chown "$PG_OS_USER:" "$PRIMARY_PGDATA.next/$UPGRADED_FROM_FILE"
+	else
+		pg_warn "upgrade: could not read where the PostgreSQL $from data ends; replicas will not recognise the upgraded data as theirs and will stop, keeping their copy, until released by hand"
 	fi
 
 	jobs=$(nproc 2>/dev/null || echo 1)

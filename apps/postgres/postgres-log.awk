@@ -1,7 +1,7 @@
 # The server log's router. The postmaster writes its whole log to stderr, which
-# start-postgres.sh points at a FIFO this filter reads; the node logs what an app prints on
-# stdout as information and what it prints on stderr as a warning, so each line is
-# written to the one that says how much it matters:
+# start-postgres.sh points at a FIFO this filter reads; the service's log takes what an app
+# prints on stdout as information and what it prints on stderr as a warning, so each line
+# is written to the one that says how much it matters:
 #
 #   stderr (warning)  ERROR, FATAL and PANIC; a WARNING from the server itself (not from a
 #                     client's session), or one telling a session that the server crashed
@@ -16,7 +16,7 @@
 #
 # DETAIL, HINT, CONTEXT, STATEMENT, QUERY and LOCATION lines, and the unprefixed lines of a
 # message that spans several, go where the line they belong to went. A replica that cannot
-# reach node 1 retries every 5 s; that line is written at most once a minute, with a count
+# reach the primary retries every 5 s; that line is written at most once a minute, with a count
 # of the repeats not shown.
 #
 # Lines look like log_line_prefix '%m [%p] %q%u@%d ': "2026-10-17 16:46:09.404 UTC [5310]
@@ -58,8 +58,8 @@ function classify(sev, msg, session) {
 	if (sev == "FATAL")
 		return routine_fatal(msg) ? "info" : "warn"
 	if (sev == "ERROR") {
-		# A replica making sure node 1 holds its slot, racing node 1 creating it.
-		if (msg ~ /^replication slot "replica_[0-9]+" already exists/)
+		# A replica making sure the primary holds its slot, racing a create of it.
+		if (msg ~ /^replication slot "[a-z0-9_]+" already exists/)
 			return "info"
 		# A statement cancelled on purpose: nothing went wrong.
 		if (msg ~ /^canceling statement due to user request/ || msg ~ /^canceling autovacuum task/)
@@ -133,7 +133,7 @@ function limit(key, line,    t, note) {
 		dest = limit("stream", line)
 	else
 		dest = classify(sev, msg, session)
-	# Node 1 is back: say how many retries were not shown.
+	# The primary is back: say how many retries were not shown.
 	shown = 0
 	if (msg ~ /^started streaming WAL from primary/) {
 		for (key in held) {

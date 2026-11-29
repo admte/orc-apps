@@ -15,35 +15,36 @@ set -eu
 # next write to every page a full-page image, inflating WAL and the captures with it.
 # The checkpointer still runs on its own schedule (checkpoint_timeout, max_wal_size).
 #
-# Only the writer keeps anything in the durable root. A replica's root is empty, so it
-# has nothing to make consistent, and a writer whose postmaster is down is already at
-# rest. A non-zero exit here skips the capture, so it is reserved for a checkpoint that
+# Only the primary keeps anything in the durable root. A replica's root is empty, so it
+# has nothing to make consistent, and a primary whose postmaster is down is already at
+# rest. Which one this machine is, the start phase records in the machine-local state;
+# with no record, no start has run and nothing is running. A non-zero exit here skips the capture, so it is reserved for a checkpoint that
 # was asked for and refused.
 #
 # The hook runs on every capture, every few minutes, so its ordinary outcomes are not
-# logged: the node log would fill with the same line. Only a refusal is.
+# logged: the log would fill with the same line. Only a refusal is.
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PG_PHASE=hook_pre
 # shellcheck source=postgres-common.sh
 . "$SCRIPT_DIR/postgres-common.sh"
 
-PG_FLAGS="slot $PG_LOCAL_FLAGS"
+PG_FLAGS="$PG_LOCAL_FLAGS"
 pg_parse_args "$@"
 pg_init
 CHECKPOINT_AFTER_MB=64
 
 # A replica keeps nothing durable here.
-if ! pg_is_writer; then
+if [ "$(cat "$ROLE_FILE" 2>/dev/null)" != primary ]; then
 	sync
 	exit 0
 fi
 
-# While node 1 decides whether another node holds newer data, or copies from one, its
-# durable root is not the database's yet: a capture now could become a restore point
+# While the primary decides whether another machine holds newer data, or copies from one,
+# its durable root is not the database's yet: a capture now could become a restore point
 # older or emptier than what the replicas hold. Refusing skips this capture.
 if [ -e "$RECOVERING" ]; then
-	pg_fail "node 1 is still deciding, copying or upgrading before it opens; skipping this capture"
+	pg_fail "the primary is still deciding, copying or upgrading before it opens; skipping this capture"
 fi
 # A major upgrade in progress, or interrupted and not yet resumed: the durable root holds
 # two clusters sharing their files, which is no restore point.
@@ -51,7 +52,7 @@ if [ -e "$UPGRADE_JOURNAL" ]; then
 	pg_fail "a major upgrade is in progress; skipping this capture"
 fi
 
-# No cluster in the durable root yet, or a writer that is not running: at rest already.
+# No cluster in the durable root yet, or a primary that is not running: at rest already.
 if [ ! -s "$PRIMARY_PGDATA/PG_VERSION" ]; then
 	sync
 	exit 0
