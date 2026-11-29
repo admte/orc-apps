@@ -2,9 +2,8 @@
 set -eu
 
 # Install phase: the PostgreSQL server and client packages for one major version
-# (--version; without it, the major of a cluster already on this machine, else the
-# manifest's default_version) from the PGDG apt repository, at the newest minor it offers
-# for this OS release. Installing again is how a minor moves: the start phase never runs
+# (--version; without it, the major of a cluster already on this machine) from the PGDG
+# apt repository, at the newest minor it offers for this OS release. Installing again is how a minor moves: the start phase never runs
 # apt, so a restart never changes the minor.
 #
 # When this machine already holds a cluster of an older major (a version change, or data
@@ -14,6 +13,10 @@ set -eu
 #
 # A major the repository does not offer for this OS release is an error, never a quiet
 # switch to another major or another release's packages.
+#
+# This app runs its own PostgreSQL on port 5432. A machine already running a PostgreSQL
+# cluster of its own (a distribution package's, or another install's) is refused before
+# anything is changed.
 #
 # No cluster is created here and no secret is written, so the result is identical on
 # every machine and safe to snapshot into a reusable machine image. initdb, the
@@ -26,6 +29,7 @@ PG_PHASE=install
 PG_FLAGS="version $PG_LOCAL_FLAGS"
 pg_parse_args "$@"
 pg_init
+pg_init_major
 
 # The older major of a cluster already here, or nothing.
 OLD_MAJOR=""
@@ -44,14 +48,30 @@ extension_packages() {
 		sed "s/^postgresql-$OLD_MAJOR-/postgresql-$PG_MAJOR-/"
 }
 
-record_major() {
-	mkdir -p "$MAJORS_DIR"
-	: >"$MAJORS_DIR/$1"
+# The fingerprint of the key that signs the PGDG repository (www.postgresql.org/download).
+PGDG_KEY_FINGERPRINT=B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8
+
+# Clusters running on this machine that this app does not own: the ones registered with
+# postgresql-common (this app never registers its own), and any postgresql@ unit. One
+# line each, nothing when there are none.
+foreign_clusters() {
+	if command -v pg_lsclusters >/dev/null 2>&1; then
+		pg_lsclusters -h 2>/dev/null | awk '$4 ~ /^online/ { print "cluster " $1 "/" $2 " on port " $3 }'
+	fi
+	if systemctl is-active --quiet 'postgresql@*' 2>/dev/null; then
+		systemctl list-units --plain --no-legend --state=active 'postgresql@*' 2>/dev/null |
+			awk '{ print "service " $1 }'
+	fi
 }
 
 [ "$(id -u)" -eq 0 ] || pg_fail "must run as root"
 command -v apt-get >/dev/null 2>&1 || pg_fail "unsupported distribution: apt-get not found"
 pg_need systemctl
+
+foreign=$(foreign_clusters)
+if [ -n "$foreign" ]; then
+	pg_fail "PostgreSQL is already running on this machine ($(printf '%s' "$foreign" | tr '\n' ';' | sed 's/;$//; s/;/; /g')); this app needs its own install and port 5432. Nothing was changed"
+fi
 
 export DEBIAN_FRONTEND=noninteractive
 # needrestart's apt hook reports on stderr which services it restarted after each
@@ -75,12 +95,12 @@ unavailable() {
 	pg_fail "PostgreSQL $1 cannot be installed on $release: $2. Choose another PostgreSQL major version"
 }
 
-# openssl is used by the start phase to generate a server certificate when the
-# deployment supplies none.
-pg_note "installing prerequisites (ca-certificates, curl, openssl, postgresql-common)"
+# openssl is used by the start phase to read the server certificate's names and to
+# generate one when none is supplied; gpg checks the repository's signing key.
+pg_note "installing prerequisites (ca-certificates, curl, gnupg, openssl, postgresql-common)"
 mkdir -p "$STATE_DIR"
 apt-get update -qq || true
-apt-get install -y -qq ca-certificates curl openssl postgresql-common ||
+apt-get install -y -qq ca-certificates curl gnupg openssl postgresql-common ||
 	unavailable "$PG_MAJOR" "the prerequisites could not be installed from the distribution's own repositories"
 
 # The distro's postgresql-common creates and enables a "main" cluster the moment the
@@ -96,9 +116,18 @@ fi
 
 pg_note "installing the PGDG signing key"
 mkdir -p /etc/apt/keyrings
-curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /etc/apt/keyrings/pgdg.asc ||
+key_tmp=$(mktemp -d)
+trap 'rm -rf "$key_tmp"' EXIT
+curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o "$key_tmp/pgdg.asc" ||
 	unavailable "$PG_MAJOR" "the PostgreSQL repository's signing key could not be fetched from www.postgresql.org"
-chmod a+r /etc/apt/keyrings/pgdg.asc
+# Every primary key in the file must be the one expected, before apt is told to trust it.
+mkdir -m 0700 "$key_tmp/gnupg"
+fingerprints=$(gpg --homedir "$key_tmp/gnupg" --batch --show-keys --with-colons "$key_tmp/pgdg.asc" 2>/dev/null |
+	awk -F: '$1 == "pub" { want = 1; next } want && $1 == "fpr" { print $10; want = 0 }')
+if [ "$fingerprints" != "$PGDG_KEY_FINGERPRINT" ]; then
+	pg_fail "the PostgreSQL repository's signing key fetched from www.postgresql.org is not the expected one (fingerprint $PGDG_KEY_FINGERPRINT; got: $(printf '%s' "${fingerprints:-none}" | tr '\n' ' ')); not installing it"
+fi
+install -m 0644 "$key_tmp/pgdg.asc" /etc/apt/keyrings/pgdg.asc
 
 pg_note "configuring the PGDG apt repo for $distro/$codename ($arch)"
 printf 'deb [arch=%s signed-by=/etc/apt/keyrings/pgdg.asc] https://apt.postgresql.org/pub/repos/apt %s-pgdg main\n' \
@@ -127,7 +156,6 @@ apt-get install -y -qq -o Dpkg::Options::=--force-confold $packages $(extension_
 
 for m in $OLD_MAJOR $PG_MAJOR; do
 	[ -x "$(pg_bin_of "$m")/postgres" ] || pg_fail "postgresql-$m installed but $(pg_bin_of "$m")/postgres is missing"
-	record_major "$m"
 done
 id "$PG_OS_USER" >/dev/null 2>&1 || pg_fail "the $PG_OS_USER account was not created by the package"
 
@@ -135,7 +163,7 @@ id "$PG_OS_USER" >/dev/null 2>&1 || pg_fail "the $PG_OS_USER account was not cre
 systemctl disable --now postgresql >/dev/null 2>&1 || true
 
 # Directories the start phase fills. The durable root is left alone here: whether it
-# already holds a cluster is the writer's decision at start, and a deployment that
+# already holds a cluster is the primary's decision at start, and a deployment that
 # mounts storage there expects to find it untouched.
 mkdir -p "$APP_ROOT/replica" "$TLS_DIR"
 chown "$PG_OS_USER:$PG_OS_USER" "$APP_ROOT/replica" "$TLS_DIR"
