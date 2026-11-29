@@ -1,18 +1,18 @@
 #!/bin/sh
-# Where a cluster's data ends, and whether one node's data contains another's. Sourced by
-# the start phase, never executed. See "Recovery and durability" in start-postgres.sh.
+# Where a cluster's data ends, and whether one machine's data contains another's. Sourced
+# by the start phase, never executed. See "Recovery and durability" in start-postgres.sh.
 #
 # A position is three words: the cluster's system identifier, a timeline, and a WAL
-# position in decimal bytes. Node 1 never decides from a guess, so every function here
-# either answers exactly or says it could not.
+# position in decimal bytes. The primary never decides from a guess, so every function
+# here either answers exactly or says it could not.
 
-# The conninfo for a replication connection to a peer, authenticated by this node's
+# The conninfo for a replication connection to a peer, authenticated by this machine's
 # client certificate and verifying the peer's server certificate against the CA.
 pg_peer_conninfo() {
 	pg_split_host "$1"
 	printf 'host=%s port=%s user=%s sslmode=verify-full sslrootcert=%s sslcert=%s sslkey=%s connect_timeout=5 application_name=%s' \
 		"$PEER_HOST" "$PEER_PORT" "$REPLICATION_ROLE" "$TLS_DIR/ca.pem" \
-		"$TLS_DIR/client.crt" "$TLS_DIR/client.key" "$CLUSTER_NAME-$PG_SLOT-ask"
+		"$TLS_DIR/client.crt" "$TLS_DIR/client.key" "$(pg_app_name)-ask"
 }
 
 # Hex LSN (0/C46EBE0) to decimal bytes, and back.
@@ -204,45 +204,99 @@ pg_contains() {
 	[ "$b_lsn" -le "$switch" ]
 }
 
-# The replication slot node 1 holds for the replica in slot N.
-slot_name() {
-	echo "replica_$1"
+# The application_name this machine connects under: its slot name, or the cluster name
+# for a machine that runs alone.
+pg_app_name() {
+	if [ -n "${SELF_ENTRY:-}" ]; then
+		pg_slot_name "$SELF_ENTRY"
+	else
+		echo "$CLUSTER_NAME"
+	fi
 }
 
-# verify-full: node 1's certificate has to be issued by the configured CA and carry the
-# name this replica dialed.
-writer_conninfo() {
-	pg_split_host "$WRITER"
+# verify-full: the primary's certificate has to be issued by the configured CA and carry
+# the name this replica dialed.
+primary_conninfo() {
+	pg_split_host "$PRIMARY_ENTRY"
 	printf 'host=%s port=%s user=%s sslmode=verify-full sslrootcert=%s sslcert=%s sslkey=%s application_name=%s' \
 		"$PEER_HOST" "$PEER_PORT" "$REPLICATION_ROLE" "$TLS_DIR/ca.pem" \
-		"$TLS_DIR/client.crt" "$TLS_DIR/client.key" "$CLUSTER_NAME-$PG_SLOT"
+		"$TLS_DIR/client.crt" "$TLS_DIR/client.key" "$(pg_app_name)"
 }
 
-# Makes sure node 1 holds this replica's slot. Node 1 creates the slots of the nodes it
-# knows of when it opens; a replica whose slot node 1 lacks (added by hand, or node 1
-# copied its cluster from a node and could not tell the others' numbers) creates its own.
-# It asks first, so node 1 does not log an "already exists" error for every replica start.
-ensure_slot() {
-	conn="$(writer_conninfo) replication=true"
-	out=$(pg_as_postgres "$PG_BIN/psql" -X -A -t -q -w -d "$conn" \
-		-c "READ_REPLICATION_SLOT $(slot_name "$PG_SLOT")" 2>&1) || out=""
+# Runs one replication command on the primary; prints its answer, or its error.
+primary_command() {
+	pg_as_postgres "$PG_BIN/psql" -X -A -t -q -w -d "$(primary_conninfo) replication=true" -c "$1" 2>&1
+}
+
+# This replica's slot on the primary, as READ_REPLICATION_SLOT reports it: "physical|..."
+# when it exists, empty when it does not.
+slot_state() {
+	out=$(primary_command "READ_REPLICATION_SLOT $SLOT_NAME") || out=""
 	case "$out" in
-	physical"|"*) return 0 ;;
+	physical"|"*) echo "$out" ;;
 	esac
-	out=$(pg_as_postgres "$PG_BIN/psql" -X -A -t -q -w -d "$conn" \
-		-c "CREATE_REPLICATION_SLOT $(slot_name "$PG_SLOT") PHYSICAL RESERVE_WAL" 2>&1) && return 0
+}
+
+# Makes sure the primary holds this replica's slot before the replica streams on data it
+# keeps; the primary carries no slots over when it is rebuilt from a copy or a restore.
+# A new slot holds WAL from the primary's position now: when the replica needs older WAL
+# that is gone, streaming fails and the replica copies afresh (seed_replica).
+ensure_slot() {
+	[ -z "$(slot_state)" ] || return 0
+	out=$(primary_command "CREATE_REPLICATION_SLOT $SLOT_NAME PHYSICAL RESERVE_WAL") && return 0
 	case "$out" in
 	*"already exists"*) return 0 ;;
 	esac
-	pg_warn "could not make sure node 1 holds slot $(slot_name "$PG_SLOT"): $(printf '%s' "$out" | tr '\n' ' ')"
+	pg_warn "could not make sure the primary holds slot $SLOT_NAME: $(printf '%s' "$out" | tr '\n' ' ')"
 	return 1
 }
 
+# Drops this replica's slot on the primary, if it has one, so a copy can create it afresh
+# (pg_basebackup -C). A slot the primary gave up (its WAL is gone) cannot be used again.
+drop_slot() {
+	[ -n "$(slot_state)" ] || return 0
+	out=$(primary_command "DROP_REPLICATION_SLOT $SLOT_NAME") && {
+		pg_note "dropped this replica's old slot $SLOT_NAME on the primary, to create it afresh"
+		return 0
+	}
+	pg_warn "could not drop slot $SLOT_NAME on the primary: $(printf '%s' "$out" | tr '\n' ' ')"
+	return 1
+}
+
+# What an upgraded primary's data was upgraded from, which it publishes as a setting (see
+# postgres-upgrade.sh): sets UPG_MAJOR UPG_SYSID UPG_TLI UPG_LSN and UPG_HISTORY ("tli
+# switchpoint" lines), and returns 0; or returns 1 when the primary publishes none (it was
+# never upgraded, or by an app that did not publish it) or did not answer.
+pg_ask_upgraded_from() {
+	UPG_MAJOR="" UPG_SYSID="" UPG_TLI="" UPG_LSN="" UPG_HISTORY=""
+	out=$(primary_command "SHOW $UPGRADED_FROM_SETTING") || return 1
+	parse_upgraded_from "$out"
+}
+
+# Reads the published form, "MAJOR SYSID TLI LSN[,TLI SWITCHPOINT]...", LSNs in decimal.
+parse_upgraded_from() {
+	whole=$1
+	# shellcheck disable=SC2086 # split into its four words on purpose
+	set -- ${whole%%,*}
+	[ "$#" -eq 4 ] || return 1
+	case "$1:$2:$3:$4" in
+	*[!0-9:]* | :* | *::* | *:) return 1 ;;
+	esac
+	UPG_MAJOR=$1 UPG_SYSID=$2 UPG_TLI=$3 UPG_LSN=$4
+	UPG_HISTORY=""
+	case "$whole" in
+	*,*) UPG_HISTORY=$(printf '%s\n' "${whole#*,}" | tr ',' '\n' | grep -E '^[0-9]+ [0-9]+$' || true) ;;
+	esac
+	return 0
+}
+
 # Whether data A contains data B, majors included: MAJOR SYSID TLI LSN for each, A's
-# history in CONTAINS_HISTORY. Data of a newer major contains data of an older one: pg_upgrade
-# gives the upgraded cluster a new system identifier, and the only way to newer-major data
-# is upgrading the older data (a replica only ever copies the writer). Equal majors compare
-# as pg_contains does.
+# history in CONTAINS_HISTORY. The primary's view, used when it decides: data of a newer
+# major contains data of an older one, since pg_upgrade gives the upgraded cluster a new
+# system identifier and the only way to newer-major data is upgrading the older data (a
+# replica only ever copies the primary). Equal majors compare as pg_contains does. A
+# replica judges an upgraded primary more strictly, by what it was upgraded from
+# (start_replica).
 pg_contains_major() {
 	if [ "$1" -ne "$5" ]; then
 		[ "$1" -gt "$5" ]

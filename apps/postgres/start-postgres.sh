@@ -3,26 +3,29 @@ set -eu
 
 # Start phase. Prepares this machine's cluster and ends by exec'ing the postmaster under
 # the postgres account, so PostgreSQL is the service's own process and the stop signal
-# (SIGINT, fast shutdown) reaches it directly.
+# (SIGINT, fast shutdown) reaches it directly. Nothing else runs beside it.
 #
-# Machines are told apart by a number (slot). Machine 1 is the writer: it keeps its cluster
-# in the durable root and owns the application role and database. Every other machine is
-# a streaming replica of it. With no slot given the machine is 1 and runs alone.
+# Which machine this is. The peers list names every machine of the database, one per line;
+# the first entry is the primary, and this machine is the entry its own server certificate
+# names (postgres-common.sh, pg_identify). The primary keeps its cluster in the durable root
+# and owns the superuser login and the database; every other machine is a streaming replica
+# of it. With no peers list the machine runs alone, as the primary.
 #
-# Authentication: the postgres superuser has no password and is reachable over the Unix
-# socket alone. The application role uses SCRAM, and TLS is always on -- a server
-# certificate is generated on first start when none is supplied, and pg_hba.conf has only
-# hostssl rules. Replication is authenticated by certificate: a replica presents a client
-# certificate, and the writer accepts any certificate the configured CA issued, so no
-# replication secret is shared (use a CA scoped to this database).
+# Authentication: the postgres account has no password and is reachable over the Unix
+# socket alone. The superuser login the app creates (db_superuser) uses SCRAM, and TLS is
+# always on -- a server certificate is generated on first start when none is supplied, and
+# pg_hba.conf has only hostssl rules. Replication is authenticated by certificate: a
+# replica presents a client certificate, and the primary accepts any certificate the
+# configured CA issued, so no replication secret is shared (use a CA scoped to this
+# database).
 #
-# Recovery and durability. Replication is asynchronous, so losing machine 1 loses at most
-# the replication lag -- provided the newest copy is never thrown away:
+# Recovery and durability. Replication is asynchronous, so losing the primary loses at
+# most the replication lag -- provided the newest copy is never thrown away:
 #
-# 1. Machine 1 is always the writer. No replica is promoted, nothing moves the writer, and a
-#    running writer keeps running whatever else is unreachable.
-# 2. A machine 1 that cannot be sure it holds the newest data proves it before taking
-#    writes. A marker in the node-local state, keyed by the cluster's system identifier,
+# 1. The first peers entry is always the primary. No replica is promoted, nothing moves
+#    the primary, and a running primary keeps running whatever else is unreachable.
+# 2. A primary that cannot be sure it holds the newest data proves it before taking
+#    writes. A marker in the machine-local state, keyed by the cluster's system identifier,
 #    says this machine opened this cluster before (a restart, a reboot): its data is the
 #    newest by construction and it asks nobody. Otherwise (a restored cluster, a first
 #    start) it asks every other machine in the peers list where its data ends
@@ -32,39 +35,53 @@ set -eu
 #    to 60 s. A machine holding newer data -> copy from the freshest one with pg_basebackup.
 #    No data anywhere -> initdb. Existing data is replayed and opened on a new timeline, so
 #    every replica can follow it and none can follow it by accident from past its fork.
-# 3. A replica never deletes data machine 1 lacks. It keeps its cluster across restarts and
-#    streams when machine 1 contains its data; re-seeds when its data is provably a subset
-#    (machine 1 no longer holds the WAL it needs); and PARKS -- read-only, disconnected,
-#    probe unready, data kept -- when it holds anything machine 1 does not.
+# 3. A replica never deletes data the primary lacks. It keeps its cluster across restarts
+#    and streams when the primary contains its data; copies afresh when its data is
+#    provably contained in the primary's (the primary no longer holds the WAL it needs, or
+#    upgraded it to a new major); and PARKS -- read-only, disconnected, probe unready, data
+#    kept -- when it holds anything the primary does not.
 #
 # A position is (system identifier, timeline, WAL position); data A contains data B when
 # they share the identifier and B's position lies on A's history (postgres-position.sh).
-# Across a major upgrade the identifier changes; data of a newer major contains data of an
-# older one, because the only way to it is pg_upgrade of that older data (see below).
 #
-# Major versions. The version is the PostgreSQL major. Machine 1 holding data of an older
+# Replication slots. Each replica holds a physical slot on the primary named after its own
+# peers entry, so the primary keeps the WAL it still needs. The replica creates it: as
+# part of every copy (pg_basebackup -C, dropping an old one of the same name first), and
+# before streaming on data it keeps. The primary drops only slots it has given up
+# (wal_status 'lost') that nothing streams from.
+#
+# Major versions. The version is the PostgreSQL major. A primary holding data of an older
 # major upgrades it in place with pg_upgrade --link (postgres-upgrade.sh has the steps and
-# what an interruption does); a replica keeps serving its old copy read-only until machine
-# 1 answers on the new major, then copies afresh. Data or a writer of a NEWER major than
-# the one asked for is refused with a HOLD: a downgrade needs a dump and a restore.
+# what an interruption does); a replica keeps serving its old copy read-only until the
+# primary answers on the new major, then copies afresh once the primary shows its data is
+# an upgrade of that copy. Data or a primary of a NEWER major than the one asked for is
+# refused with a HOLD: a downgrade needs a dump and a restore.
 #
-# Never failing a start: this script never exits non-zero for a reason that would come back
-# on the next try, since a supervisor may replace a machine whose app keeps failing and a
-# replaced replica takes its data with it. A start that cannot go on logs "HOLD:" with the
-# reason every ten minutes and keeps the server down until the app is restarted. While it
-# holds, waits or copies, nothing listens for clients.
+# A full data volume: see pg_disk_check in postgres-common.sh. Each start keeps a reserve
+# of the volume, and a start that finds it full gives the reserve back and runs read-only.
+#
+# Exit or hold. A setup error the same start would hit again (not root, a missing binary,
+# a bad value, missing certificates, a certificate that names no peers entry) exits
+# non-zero with the reason. A start that stops where exiting could lose data holds
+# instead: it logs "HOLD:" with the reason every ten minutes and keeps the server down
+# until the app is restarted, because a supervisor may replace a machine whose app keeps
+# failing, and a replaced machine takes its data with it. Those are pg_hold's callers:
+# data of a newer major than asked for, a cluster that does not start or cannot be read,
+# and files in a data directory that are not a cluster. While it holds, waits or copies,
+# nothing listens for clients.
 #
 # Operator escape hatches, one-shot files on the machine itself:
-#   touch /var/lib/orc-postgres/force-start     machine 1 stops waiting for the machines that
-#       do not answer and goes on with the freshest data among those that did, its own
-#       included; writes only the silent machines hold are given up. With no data among
+#   touch /var/lib/orc-postgres/force-start     the primary stops waiting for the machines
+#       that do not answer and goes on with the freshest data among those that did, its
+#       own included; writes only the silent machines hold are given up. With no data among
 #       them it creates a NEW, EMPTY database, and says so first.
 #   touch /var/lib/orc-postgres/release-parked  a parked replica moves its cluster aside to
-#       replica/standby/parked-<time> (kept) and re-seeds from machine 1.
+#       replica/standby/parked-<time> (kept) and copies afresh from the primary.
 #
 # Every decision is a log line prefixed "postgres start:", naming each machine and its
-# position. Progress goes to stdout (information); HOLD, WAIT, FORCED, PARKED and failed
-# copies go to stderr (warning). The server's own log is routed by postgres-log.awk.
+# position. Progress goes to stdout (information); HOLD, WAIT, FORCED, PARKED, DISK FULL
+# and failed copies go to stderr (warning). The server's own log is routed by
+# postgres-log.awk.
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PG_PHASE=start
@@ -75,21 +92,21 @@ PG_PHASE=start
 # shellcheck source=postgres-upgrade.sh
 . "$SCRIPT_DIR/postgres-upgrade.sh"
 
-PG_FLAGS="version slot pool writer peers db-name db-user db-password-file max-connections
+PG_FLAGS="version peers db-name db-superuser db-password-file max-connections
 ca-file server-cert-file server-key-file client-cert-file client-key-file $PG_LOCAL_FLAGS"
 pg_parse_args "$@"
 pg_init
+pg_init_major
 
+# Stops this start for good, without exiting: used only where exiting could lose data
+# (see "Exit or hold" above). Everything else that cannot go on exits with pg_fail.
 pg_hold() {
 	pg_warn "HOLD: $*"
-	pg_warn "HOLD: this node stays down until the app is restarted"
+	pg_warn "HOLD: this machine's PostgreSQL stays down until the app is restarted"
 	while :; do
 		sleep 600
 		pg_warn "HOLD: $*"
 	done
-}
-pg_fail() {
-	pg_hold "$@"
 }
 
 # The bootstrap postmaster's log, in the app's own root rather than the distro's
@@ -108,23 +125,23 @@ fi
 [ -x "$PG_BIN/postgres" ] || pg_fail "no install found; install must run first bin=$PG_BIN"
 id "$PG_OS_USER" >/dev/null 2>&1 || pg_fail "the $PG_OS_USER account is missing"
 
-case "$PG_SLOT" in
-'' | *[!0-9]*) pg_fail "SLOT must be a whole number, got '$PG_SLOT'" ;;
-esac
-[ "$PG_SLOT" -ge 1 ] || pg_fail "SLOT must be 1 or higher, got '$PG_SLOT'"
-
-DB_USER=${DB_USER:-app}
+DB_SUPERUSER=${DB_SUPERUSER:-admin}
 DB_NAME=${DB_NAME:-app}
 MAX_CONNECTIONS=${MAX_CONNECTIONS:-100}
 case "$MAX_CONNECTIONS" in
-'' | *[!0-9]*) pg_fail "MAX_CONNECTIONS must be a positive integer, got '$MAX_CONNECTIONS'" ;;
+'' | *[!0-9]*) pg_fail "max_connections must be a positive whole number, got '$MAX_CONNECTIONS'" ;;
 esac
-[ "$MAX_CONNECTIONS" -ge 1 ] || pg_fail "MAX_CONNECTIONS must be a positive integer, got '$MAX_CONNECTIONS'"
+[ "$MAX_CONNECTIONS" -ge 1 ] || pg_fail "max_connections must be a positive whole number, got '$MAX_CONNECTIONS'"
+case "$DB_SUPERUSER" in
+"$PG_OS_USER" | "$REPLICATION_ROLE")
+	pg_fail "db_superuser cannot be '$DB_SUPERUSER': that name is kept for the app's own use; choose another"
+	;;
+esac
 
-# The application password, from the sensitive param's file, or empty when none was
-# supplied this start. Read here, before the exec: the file may be withdrawn once the
-# app has started, and a later service-manager restart then runs with it gone. An
-# existing cluster already holds the role, so a start without it is not an error.
+# The superuser's password, from the file --db-password-file names, or empty when none
+# was given. Whoever starts the app supplies the file at every start, so it is read here,
+# as the start runs, and never kept. A start without it is not an error once the cluster
+# exists: the login is already there.
 app_password() {
 	if [ -z "${DB_PASSWORD_FILE:-}" ] || [ ! -r "$DB_PASSWORD_FILE" ]; then
 		return 0
@@ -194,22 +211,38 @@ stage_tls() {
 		generate_server_cert
 	fi
 
-	# A replica dials the writer, so the client identity is required there; node 1 uses it
-	# only to ask the other nodes where their data ends, which it checks for itself.
+	# A replica dials the primary, so the client identity is required there; the primary
+	# uses it only to ask the other machines where their data ends.
 	if stage_pem CLIENT_CERT_FILE client.crt && stage_pem CLIENT_KEY_FILE client.key; then
 		PG_HAVE_CLIENT=yes
 	else
 		drop_pem client.crt
 		drop_pem client.key
-		if ! pg_is_writer; then
-			pg_fail "node $PG_SLOT is a replica: it needs client_cert and client_key to authenticate to the writer"
-		fi
-	fi
-
-	if ! pg_is_writer && [ "$PG_HAVE_CA" != yes ]; then
-		pg_fail "node $PG_SLOT is a replica: it needs ca to verify the writer"
 	fi
 	pg_note "staged the TLS material dir=$TLS_DIR ca=$PG_HAVE_CA client=$PG_HAVE_CLIENT"
+}
+
+# Which machine this is, from the peers list and the server certificate supplied; exits
+# when the certificate names no peers entry, or more than one. Records the role for the
+# capture hook.
+identify() {
+	cert=""
+	[ -e "$TLS_DIR/server.self-signed" ] || cert="$TLS_DIR/server.crt"
+	pg_identify "$PEERS_CACHE" "$cert" || pg_fail "$IDENTITY_ERROR"
+	if pg_is_primary; then
+		if [ -n "$SELF_ENTRY" ]; then
+			pg_note "this machine is $SELF_ENTRY, the first peers entry: the primary"
+		fi
+	else
+		SLOT_NAME=$(pg_slot_name "$SELF_ENTRY")
+		pg_note "this machine is $SELF_ENTRY: a replica of $PRIMARY_ENTRY, the first peers entry (replication slot $SLOT_NAME)"
+		[ "$PG_HAVE_CLIENT" = yes ] ||
+			pg_fail "this machine is a replica: it needs client_cert and client_key to authenticate to the primary"
+		[ "$PG_HAVE_CA" = yes ] ||
+			pg_fail "this machine is a replica: it needs ca to verify the primary"
+	fi
+	echo "$PG_ROLE" >"$ROLE_FILE.new"
+	mv -f "$ROLE_FILE.new" "$ROLE_FILE"
 }
 
 # Memory and WAL sizes from this machine, in MB, into TUNE_* for write_config.
@@ -247,16 +280,6 @@ clamp() {
 	fi
 }
 
-# How many nodes the database has, node 1 included, from the peers list; 0 when no list
-# was supplied, which says nothing either way.
-peer_count() {
-	if [ -s "$PEERS_CACHE" ]; then
-		grep -c . "$PEERS_CACHE" || true
-	else
-		echo 0
-	fi
-}
-
 # Each start that is handed the peers list keeps a copy outside the durable root, and a
 # start without one (run by hand, or with the flag left out) uses that copy.
 stage_peers() {
@@ -273,37 +296,10 @@ stage_peers() {
 	fi
 }
 
-
-# The other nodes of the database, one per line: the peers list without this node.
-# Node 1 is recognised as WRITER (peers.first names it); any other node by the slot
-# number its name ends with ({pool}-{N}.…).
-other_peers() {
-	[ -s "$PEERS_CACHE" ] || return 0
-	while IFS= read -r peer || [ -n "$peer" ]; do
-		[ -n "$peer" ] || continue
-		[ "$peer" = "${WRITER:-}" ] && pg_is_writer && continue
-		[ "$(peer_slot "$peer")" = "$PG_SLOT" ] && continue
-		echo "$peer"
-	done <"$PEERS_CACHE"
-}
-
-# The slot number a peer's name carries ({pool}-{N}.…), or nothing for a name that
-# carries none.
-peer_slot() {
-	label=${1%%.*}
-	label=${label%%:*}
-	case "$label" in
-	*-[0-9]*)
-		n=${label##*-}
-		case "$n" in '' | *[!0-9]*) ;; *) echo "$n" ;; esac
-		;;
-	esac
-}
-
 # The settings this app owns, written to an include directory so the files initdb (or
 # pg_basebackup) produced stay untouched, and regenerated on every start. The role decides
-# the rest: a primary has no standby settings; a standby streams from node 1 through its
-# replication slot; a parked standby has nothing to stream from. postgresql.auto.conf is
+# the rest: a primary has no standby settings; a standby streams from the primary through
+# its replication slot; a parked standby has nothing to stream from. postgresql.auto.conf is
 # read after this directory, so any connection settings an older version or a copy left
 # there are removed first.
 write_config() {
@@ -333,10 +329,10 @@ ssl_key_file = '$TLS_DIR/server.key'
 ssl_min_protocol_version = 'TLSv1.2'
 password_encryption = scram-sha-256
 
-# Streaming replication. Each replica holds a physical slot on node 1 (replica_<N>), so
-# node 1 keeps exactly the WAL its replicas still need; no extra WAL is kept by size.
-# The slot's hold is bounded: past max_slot_wal_keep_size node 1 gives the slot up
-# rather than fill its disk, and that replica re-seeds.
+# Streaming replication. Each replica holds a physical slot on the primary, named after
+# its peers entry, so the primary keeps exactly the WAL its replicas still need; no extra
+# WAL is kept by size. The slot's hold is bounded: past max_slot_wal_keep_size the primary
+# gives the slot up rather than fill its disk, and that replica copies afresh.
 wal_level = replica
 max_wal_senders = 16
 max_replication_slots = 16
@@ -373,6 +369,11 @@ CONF
 	if [ "$PG_HAVE_CA" = yes ]; then
 		echo "ssl_ca_file = '$TLS_DIR/ca.pem'" >>"$conf_dir/orc.conf"
 	fi
+	# What an upgraded cluster was upgraded from, readable by a replica over its
+	# replication connection (postgres-upgrade.sh).
+	if [ -s "$pgdata/$UPGRADED_FROM_FILE" ]; then
+		echo "$UPGRADED_FROM_SETTING = '$(tr -d "\r\n'" <"$pgdata/$UPGRADED_FROM_FILE")'" >>"$conf_dir/orc.conf"
+	fi
 
 	rm -f "$conf_dir/orc-standby.conf"
 	case "$role" in
@@ -382,8 +383,8 @@ CONF
 	standby)
 		{
 			echo "# Written by the postgres app on every start. Edits here are lost on restart."
-			echo "primary_conninfo = '$(writer_conninfo)'"
-			echo "primary_slot_name = '$(slot_name "$PG_SLOT")'"
+			echo "primary_conninfo = '$(primary_conninfo)'"
+			echo "primary_slot_name = '$SLOT_NAME'"
 		} >"$conf_dir/orc-standby.conf"
 		: >"$pgdata/standby.signal"
 		;;
@@ -411,7 +412,7 @@ HBA
 	hba_line hostssl all "$PG_OS_USER" all reject
 	hba_line hostssl all "$REPLICATION_ROLE" all reject
 	# Certificate authentication needs a CA to verify against, so replication is offered
-	# only once one is configured. A lone writer has no replicas and needs no CA.
+	# only once one is configured. A primary running alone has no replicas and needs no CA.
 	if [ "$PG_HAVE_CA" = yes ]; then
 		hba_line hostssl replication "$REPLICATION_ROLE" all "cert map=$IDENT_MAP"
 	fi
@@ -447,15 +448,17 @@ cluster_sysid() {
 		sed -n 's/^Database system identifier:[[:space:]]*//p'
 }
 
-# Stops a postmaster this script started on the given directory, if one runs.
+# Stops a postmaster this script started on the given directory, if one runs. The wait
+# stays inside the service's stop grace (120 s), so a stop during a start still ends
+# with this script.
 stop_server() {
 	if pg_running "$1"; then
-		pg_as_postgres "$PG_BIN/pg_ctl" stop -w -t 300 -s -m fast -D "$1" >/dev/null 2>&1 || true
+		pg_as_postgres "$PG_BIN/pg_ctl" stop -w -t 90 -s -m fast -D "$1" >/dev/null 2>&1 || true
 	fi
 }
 
 # A postmaster on the given directory for this script's own use: Unix socket only, so
-# no client and no other node can reach it.
+# no client and no other machine can reach it.
 start_private() {
 	pgdata=$1
 	shift
@@ -477,15 +480,17 @@ psql_local() {
 }
 
 # ---------------------------------------------------------------------------------------
-# Node 1
+# The primary
 
 start_primary() {
 	pgdata=$PRIMARY_PGDATA
-	pg_note "node 1: this node is the writer pgdata=$pgdata"
+	pg_note "primary pgdata=$pgdata"
 	prepare_dir "$PRIMARY_ROOT"
 	password=$(app_password)
 	promote=no
 	UPGRADE_FAILED=""
+	# Before any server starts on the data: crash recovery needs room too.
+	pg_disk_check "$PRIMARY_ROOT"
 
 	upgrade_resume
 	if [ -s "$pgdata/PG_VERSION" ]; then
@@ -497,19 +502,19 @@ start_primary() {
 		adopt_cluster "$pgdata"
 	fi
 
-	others=$(other_peers)
+	others=$(pg_other_entries "$PEERS_CACHE")
 	sysid=""
 	[ ! -s "$pgdata/PG_VERSION" ] || sysid=$(cluster_sysid "$pgdata")
-	if [ -n "$sysid" ] && [ -s "$WRITER_OPEN" ] && [ "$(cat "$WRITER_OPEN")" = "$sysid" ]; then
+	if [ -n "$sysid" ] && [ -s "$PRIMARY_OPEN" ] && [ "$(cat "$PRIMARY_OPEN")" = "$sysid" ]; then
 		pg_note "this machine opened this cluster before; its data is the newest, asking nobody"
 	elif [ -z "$others" ]; then
-		pg_note "no other nodes listed; this node's data is the database's"
+		pg_note "no other machines listed; this machine's data is the database's"
 	else
 		if [ "$PG_HAVE_CA" != yes ] || [ "$PG_HAVE_CLIENT" != yes ]; then
-			pg_fail "node 1 must ask the other nodes where their data ends, which needs ca, client_cert and client_key"
+			pg_fail "the primary must ask the other machines where their data ends, which needs ca, client_cert and client_key"
 		fi
 		: >"$RECOVERING"
-		writer_decide "$pgdata" "$others"
+		primary_decide "$pgdata" "$others"
 	fi
 
 	if [ ! -s "$pgdata/PG_VERSION" ]; then
@@ -532,7 +537,7 @@ start_primary() {
 			open_session "$pgdata" "$password" yes
 			promote=no
 		fi
-		upgrade_cluster "$have" "$PG_MAJOR" || pg_warn "upgrade: NOT UPGRADED: $UPGRADE_FAILED; this node keeps serving PostgreSQL $have and tries again on its next restart"
+		upgrade_cluster "$have" "$PG_MAJOR" || pg_warn "upgrade: NOT UPGRADED: $UPGRADE_FAILED; this machine keeps serving PostgreSQL $have and tries again on its next restart"
 	fi
 	pg_bin_for "$(cluster_major "$pgdata")"
 
@@ -540,22 +545,22 @@ start_primary() {
 	[ "$promote" = no ] || : >"$pgdata/standby.signal"
 	open_session "$pgdata" "$password" "$promote"
 	password=""
-	cluster_sysid "$pgdata" >"$WRITER_OPEN"
+	cluster_sysid "$pgdata" >"$PRIMARY_OPEN"
 	rm -f "$RECOVERING"
-	if [ -n "$UPGRADE_FAILED" ]; then
-		printf 'PostgreSQL %s is asked for and this node serves %s: %s\n' "$PG_MAJOR" "$have" "$UPGRADE_FAILED" >"$STATE_DIR/upgrade-failed"
+	if [ "$PG_READ_ONLY" = yes ]; then
+		pg_warn "starting the primary READ-ONLY (PostgreSQL $(cluster_major "$pgdata")): the data volume is full; see DISK FULL above"
 	else
-		rm -f "$STATE_DIR/upgrade-failed"
+		pg_note "starting the primary (PostgreSQL $(cluster_major "$pgdata"))"
 	fi
-	pg_note "starting the writer (PostgreSQL $(cluster_major "$pgdata"))"
 	exec_postgres "$pgdata"
 }
 
-# Data, or a writer, of a newer major than the one asked for: a downgrade, which only a
-# dump and a restore can do. Held rather than attempted, and the data is left untouched.
+# Data, or a primary, of a newer major than the one asked for: a downgrade, which only a
+# dump and a restore can do. Held rather than attempted, and the data is left untouched:
+# exiting would invite a replacement of this machine, and its data with it.
 refuse_newer() {
 	[ "$1" -gt "$PG_MAJOR" ] || return 0
-	pg_fail "$2 is PostgreSQL $1 and this app is set to $PG_MAJOR: moving to an older major is refused, because it needs a dump and a restore (pg_dump on $1, restored into a new $PG_MAJOR database). Set the version back to $1 to keep running"
+	pg_hold "$2 is PostgreSQL $1 and this app is set to $PG_MAJOR: moving to an older major is refused, because it needs a dump and a restore (pg_dump on $1, restored into a new $PG_MAJOR database). Set the version back to $1 to keep running"
 }
 
 # A restored or crash-stopped cluster may carry a pid file from a postmaster that no
@@ -574,9 +579,9 @@ adopt_cluster() {
 
 init_cluster() {
 	pgdata=$1
-	[ -n "$2" ] || pg_fail "a password is required to create the cluster; pass it as a file, e.g. --db_password=@/path/to/file"
+	[ -n "$2" ] || pg_fail "a password is required to create the cluster: give db_password, as a file holding it (--db-password-file=<path>)"
 	if [ -d "$pgdata" ] && [ -n "$(ls -A "$pgdata")" ]; then
-		pg_fail "$pgdata holds files but no PostgreSQL cluster; refusing to initialize over them"
+		pg_hold "$pgdata holds files but no PostgreSQL cluster; refusing to initialize over them"
 	fi
 	prepare_dir "$pgdata"
 	pg_note "initializing a new cluster"
@@ -591,11 +596,11 @@ init_cluster() {
 	rm -f "$STATE_DIR/initdb.log"
 }
 
-# Node 1 without proof that it holds the newest data: ask every other node where its
-# data ends, and go on only when every node that may hold newer data has answered.
+# The primary without proof that it holds the newest data: ask every other machine where
+# its data ends, and go on only when every machine that may hold newer data has answered.
 # Leaves the cluster to open in $pgdata (or nothing, for a new database) and sets
 # promote=yes when existing data must start a new timeline before it opens.
-writer_decide() {
+primary_decide() {
 	pgdata=$1
 	others=$2
 	ask_dir="$STATE_DIR/ask"
@@ -615,10 +620,10 @@ writer_decide() {
 				have_local=yes
 				local_desc=$(pg_show_position "$LOCAL_SYSID" "$LOCAL_TLI" "$LOCAL_LSN")
 			else
-				pg_fail "the cluster in $pgdata has a control file that cannot be read; move it away by hand to let this node decide again"
+				pg_hold "the cluster in $pgdata has a control file that cannot be read; move it away by hand to let this machine decide again"
 			fi
 		elif [ -d "$pgdata" ] && [ -n "$(ls -A "$pgdata" 2>/dev/null)" ]; then
-			pg_fail "$pgdata holds files but no PostgreSQL cluster; move them away by hand to let this node decide again"
+			pg_hold "$pgdata holds files but no PostgreSQL cluster; move them away by hand to let this machine decide again"
 		fi
 
 		unknown="" report="" candidates=0 n=0
@@ -639,7 +644,7 @@ writer_decide() {
 				CONTAINS_HISTORY=$LOCAL_HISTORY
 				if [ "$have_local" = yes ] &&
 					pg_contains_major "$LOCAL_MAJOR" "$LOCAL_SYSID" "$LOCAL_TLI" "$LOCAL_LSN" "$ASK_MAJOR" "$ASK_SYSID" "$ASK_TLI" "$ASK_LSN"; then
-					report="$report; $peer: $desc, contained in this node's"
+					report="$report; $peer: $desc, contained in this machine's"
 				else
 					CONTAINS_HISTORY=$ASK_HISTORY
 					if [ "$have_local" = no ] ||
@@ -649,16 +654,16 @@ writer_decide() {
 						echo "$peer $ASK_MAJOR $ASK_SYSID $ASK_TLI $ASK_LSN" >"$ask_dir/$candidates"
 						printf '%s\n' "$ASK_HISTORY" >"$ask_dir/$candidates.history"
 					else
-						report="$report; $peer: $desc, DIVERGED from this node's data (not used)"
+						report="$report; $peer: $desc, DIVERGED from this machine's data (not used)"
 					fi
 				fi
 				;;
 			esac
 		done
 		if [ "$have_local" = yes ]; then
-			report="this node: PostgreSQL $LOCAL_MAJOR, $local_desc$report"
+			report="this machine: PostgreSQL $LOCAL_MAJOR, $local_desc$report"
 		else
-			report="this node: no cluster$report"
+			report="this machine: no cluster$report"
 		fi
 
 		# The freshest candidate is the one containing every other; candidates that do
@@ -693,8 +698,8 @@ writer_decide() {
 
 		if [ "$forced" = no ] && { [ -n "$unknown" ] || [ "$conflict" = yes ]; }; then
 			count=$(echo "$unknown" | wc -w)
-			why="$count of $n nodes unknown"
-			[ "$conflict" = no ] || why="$why, and the nodes ahead of this one hold data that diverged from each other"
+			why="$count of $n machines unknown"
+			[ "$conflict" = no ] || why="$why, and the machines ahead of this one hold data that diverged from each other"
 			pg_warn "WAIT round $round: $why: $report; asking again in ${pause}s; to stop waiting: touch $FORCE_START"
 			sleep "$pause"
 			pause=$((pause * 2))
@@ -722,9 +727,9 @@ writer_decide() {
 			# The copy is made with the source's own major.
 			pg_use_major "$c_major"
 			if [ "$have_local" = yes ]; then
-				pg_note "copying from $c_peer ($(pg_show_position "$c_sysid" "$c_tli" "$c_lsn"); this node $local_desc)"
+				pg_note "copying from $c_peer ($(pg_show_position "$c_sysid" "$c_tli" "$c_lsn"); this machine $local_desc)"
 			else
-				pg_note "copying from $c_peer ($(pg_show_position "$c_sysid" "$c_tli" "$c_lsn"); this node holds no cluster)"
+				pg_note "copying from $c_peer ($(pg_show_position "$c_sysid" "$c_tli" "$c_lsn"); this machine holds no cluster)"
 			fi
 			if ! copy_from "$c_peer" "$pgdata"; then
 				pg_warn "the copy from $c_peer failed; deciding again"
@@ -735,16 +740,16 @@ writer_decide() {
 		elif [ "$have_local" = yes ]; then
 			promote=yes
 		elif [ "$forced" = yes ]; then
-			pg_warn "FORCED with no data on any node that answered: creating a NEW, EMPTY database"
+			pg_warn "FORCED with no data on any machine that answered: creating a NEW, EMPTY database"
 		else
-			pg_note "no node holds data: creating a new database"
+			pg_note "no machine holds data: creating a new database"
 		fi
 		rm -rf "$ask_dir"
 		return 0
 	done
 }
 
-# Replaces this node's cluster with a copy of a peer's. The local cluster is provably
+# Replaces this machine's cluster with a copy of a peer's. The local cluster is provably
 # contained in the source's (or absent), and the durable root holds one cluster, so it is
 # discarded first; the capture hook refuses while $RECOVERING exists, so the half-built
 # copy never becomes a restore point.
@@ -763,15 +768,15 @@ copy_from() {
 		return 1
 	fi
 	# The copy is of a standby: drop its standby settings, so it opens as nothing but
-	# what this node makes of it.
+	# what this machine makes of it.
 	rm -f "$pgdata/standby.signal" "$pgdata/recovery.signal" "$pgdata/conf.d/orc-standby.conf"
 	pg_note "copied from $peer"
 	return 0
 }
 
-# One private session on node 1's cluster before it opens: replay and start a new
+# One private session on the primary's cluster before it opens: replay and start a new
 # timeline when asked (promote=yes), reconcile the roles and the database when a password
-# was supplied, and hold a replication slot for every other node listed.
+# was supplied, and drop the replication slots given up for good.
 open_session() {
 	pgdata=$1
 	password=$2
@@ -787,11 +792,11 @@ open_session() {
 	if ! start_private "$pgdata"; then
 		rm -f "$password_file"
 		cat "$BOOTSTRAP_LOG" >&2
-		pg_fail "the cluster did not start"
+		pg_hold "the cluster did not start"
 	fi
 	status=0
 	if [ "$promote" = yes ]; then
-		pg_note "replaying the data this node holds, then starting a new timeline"
+		pg_note "replaying the data this machine holds, then starting a new timeline"
 		if pg_as_postgres "$PG_BIN/pg_ctl" promote -w -t 3600 -s -D "$pgdata"; then
 			pg_note "on a new timeline: $(psql_local -d postgres -A -t -c "SELECT ('x' || substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8))::bit(32)::int || ', at ' || pg_current_wal_lsn()" 2>/dev/null || echo '?')"
 		else
@@ -801,24 +806,28 @@ open_session() {
 	fi
 	if [ "$status" -eq 0 ] && [ -n "$password" ]; then
 		pg_note "reconciling roles and the database over the socket"
+		# The superuser login is a PostgreSQL superuser, as in the official container image,
+		# and owns the database.
 		psql_local -v ON_ERROR_STOP=1 -d postgres \
-			-v replicator="$REPLICATION_ROLE" -v app_user="$DB_USER" -v app_db="$DB_NAME" \
+			-v replicator="$REPLICATION_ROLE" -v superuser="$DB_SUPERUSER" -v app_db="$DB_NAME" \
 			-v password_file="$password_file" \
 			>/dev/null <<'SQL' || status=$?
 \set pw `cat :'password_file'`
 SELECT format('CREATE ROLE %I WITH REPLICATION LOGIN', :'replicator')
 WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'replicator')
 \gexec
-SELECT format('CREATE ROLE %I WITH LOGIN', :'app_user')
-WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'app_user')
+SELECT format('CREATE ROLE %I WITH SUPERUSER LOGIN', :'superuser')
+WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'superuser')
 \gexec
-SELECT format('ALTER ROLE %I WITH LOGIN PASSWORD %L', :'app_user', :'pw')
+SELECT format('ALTER ROLE %I WITH SUPERUSER LOGIN PASSWORD %L', :'superuser', :'pw')
 \gexec
-SELECT format('CREATE DATABASE %I OWNER %I', :'app_db', :'app_user')
+SELECT format('CREATE DATABASE %I OWNER %I', :'app_db', :'superuser')
 WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = :'app_db')
 \gexec
+SELECT format('ALTER DATABASE %I OWNER TO %I', :'app_db', :'superuser')
+\gexec
 SQL
-		[ "$status" -ne 0 ] || pg_note "roles reconciled role=$DB_USER db=$DB_NAME replication_role=$REPLICATION_ROLE"
+		[ "$status" -ne 0 ] || pg_note "roles reconciled superuser=$DB_SUPERUSER db=$DB_NAME replication_role=$REPLICATION_ROLE"
 	elif [ "$status" -eq 0 ]; then
 		pg_note "no password supplied this start; leaving the existing roles as they are"
 	fi
@@ -839,44 +848,20 @@ SQL
 	stop_server "$pgdata"
 	if [ "$status" -ne 0 ]; then
 		cat "$BOOTSTRAP_LOG" >&2
-		pg_fail "preparing the writer failed (exit $status)"
+		pg_hold "preparing the primary failed (exit $status)"
 	fi
 }
 
-# A slot per other node, so each replica's WAL is kept for it while it restarts. Slots of
-# nodes no longer listed are dropped once nothing streams from them; with no list, or a
-# name that carries no slot number, nothing is dropped.
+# Each replica creates its own slot (see "Replication slots" above), so the primary keeps
+# no list of them. It drops a slot only once it has given the slot up -- the WAL the slot
+# held is gone, so no replica can stream from it again -- and nothing streams from it.
 reconcile_slots() {
-	keep=""
-	complete=yes
-	for peer in $(other_peers); do
-		n=$(peer_slot "$peer")
-		if [ -z "$n" ]; then
-			complete=no
-			continue
-		fi
-		keep="$keep $(slot_name "$n")"
+	for slot in $(psql_local -d postgres -A -t -c \
+		"SELECT slot_name FROM pg_replication_slots WHERE slot_type = 'physical' AND NOT active AND wal_status = 'lost'"); do
+		pg_note "dropping replication slot $slot: its WAL is gone, so no replica can use it again"
+		# Slot names are lower-case letters, digits and _ only, so the quoting is safe.
+		psql_local -d postgres -c "SELECT pg_drop_replication_slot('$slot')" >/dev/null || true
 	done
-	[ -s "$PEERS_CACHE" ] || complete=no
-	for slot in $keep; do
-		psql_local -v ON_ERROR_STOP=1 -d postgres -A -t -v slot="$slot" >/dev/null <<'SQL' || return 1
-SELECT pg_create_physical_replication_slot(:'slot', true)
-WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = :'slot');
-SQL
-	done
-	if [ "$complete" = yes ]; then
-		for slot in $(psql_local -d postgres -A -t -c \
-			"SELECT slot_name FROM pg_replication_slots WHERE slot_type = 'physical' AND slot_name LIKE 'replica\\_%' AND NOT active"); do
-			case " $keep " in
-			*" $slot "*) ;;
-			*)
-				pg_note "dropping slot $slot: no such node any more"
-				psql_local -d postgres -c "SELECT pg_drop_replication_slot('$slot')" >/dev/null || true
-				;;
-			esac
-		done
-	fi
-	[ -z "$keep" ] || pg_note "replication slots:$keep"
 }
 
 # ---------------------------------------------------------------------------------------
@@ -884,18 +869,20 @@ SQL
 
 start_replica() {
 	pgdata=$REPLICA_PGDATA
-	[ -n "$WRITER" ] || pg_fail "node $PG_SLOT is a replica: it needs --writer, the host name of the writer (node 1)"
-	pg_note "node $PG_SLOT: this node is a replica of $WRITER pgdata=$pgdata"
+	pg_note "replica of $PRIMARY_ENTRY pgdata=$pgdata"
 	prepare_dir "$REPLICA_ROOT"
 	prepare_dir "$REPLICA_LOCAL"
-	rm -f "$RECOVERING" "$WRITER_OPEN"
+	rm -f "$RECOVERING" "$PRIMARY_OPEN"
+	# Before any server starts on the data: replaying WAL needs room too. A replica is
+	# read-only anyway; on a full volume it only gives its reserve back and reports unready.
+	pg_disk_check "$REPLICA_ROOT"
 
 	if [ -e "$RELEASE_PARKED" ]; then
 		rm -f "$RELEASE_PARKED"
 		if [ -e "$pgdata" ]; then
 			aside="$REPLICA_LOCAL/parked-$(date -u +%Y%m%dT%H%M%SZ)"
 			mv "$pgdata" "$aside"
-			pg_note "released by $RELEASE_PARKED: this replica's cluster is kept at $aside (remove it when done); seeding afresh"
+			pg_note "released by $RELEASE_PARKED: this replica's cluster is kept at $aside (remove it when done); copying afresh"
 		fi
 		rm -f "$PARKED"
 	fi
@@ -912,7 +899,7 @@ start_replica() {
 			aside="$REPLICA_LOCAL/unreadable-$(date -u +%Y%m%dT%H%M%SZ)"
 			rm -rf "$REPLICA_LOCAL"/unreadable-*
 			mv "$pgdata" "$aside"
-			pg_warn "this replica's control file cannot be read; its files are kept at $aside and it seeds afresh"
+			pg_warn "this replica's control file cannot be read; its files are kept at $aside and it copies afresh"
 		fi
 	elif [ -d "$pgdata" ]; then
 		rm -rf "$pgdata"
@@ -925,34 +912,42 @@ start_replica() {
 	fi
 
 	local_desc="PostgreSQL $local_major, $(pg_show_position "$LOCAL_SYSID" "$LOCAL_TLI" "$LOCAL_LSN")"
-	pg_ask_peer "$WRITER"
+	pg_ask_peer "$PRIMARY_ENTRY"
 	if [ "$ASK_KIND" = data ]; then
-		# Without a version asked for, a replica runs whatever major node 1 runs.
+		# Without a version asked for, a replica runs whatever major the primary runs.
 		[ "$PG_MAJOR_EXPLICIT" = yes ] || PG_MAJOR=$ASK_MAJOR
-		refuse_newer "$ASK_MAJOR" "node 1 ($WRITER)"
+		refuse_newer "$ASK_MAJOR" "the primary ($PRIMARY_ENTRY)"
 	fi
 	refuse_newer "$local_major" "this replica's copy"
 	if [ "$local_major" -lt "$PG_MAJOR" ]; then
-		# The major is moving up. Node 1 upgrades its own data; this copy is of the old
-		# major, which no newer server can stream into. Until node 1 runs the new major the
-		# copy keeps serving reads as it is, so this replica stays ready while node 1 waits
-		# its turn; then it is replaced by a fresh copy of the upgraded data, which contains
-		# everything it held (node 1 upgraded the data this copy was streamed from).
+		# The major is moving up. The primary upgrades its own data; this copy is of the
+		# old major, which no newer server can stream into. Until the primary runs the new
+		# major the copy keeps serving reads as it is, so this replica stays ready while the
+		# primary waits its turn.
 		if [ "$ASK_KIND" != data ] || [ "$ASK_MAJOR" -ne "$PG_MAJOR" ]; then
 			serve_old_major "$pgdata" "$local_major"
 			pg_local_position "$pgdata" || true
 			local_desc="PostgreSQL $local_major, $(pg_show_position "$LOCAL_SYSID" "$LOCAL_TLI" "$LOCAL_LSN")"
 		fi
-		# pg_upgrade carries the timeline over and starts the new cluster's WAL past the old
-		# one's end, so node 1's upgraded data sits at or past everything this copy holds.
-		# Anything else (a node 1 forced onto a new, empty database) is not an upgrade of
-		# this copy's data, and the copy is kept.
+		# pg_upgrade gives the upgraded data a new system identifier and starts it on
+		# timeline 1, so neither says what it was upgraded from; the primary publishes that
+		# itself (postgres-upgrade.sh). This copy is replaced only when the data it was
+		# upgraded from contains this copy's: then the upgraded data holds everything this
+		# copy does. Anything else -- the primary forced onto a new, empty database, or
+		# upgraded from other data -- parks, keeping the copy.
 		desc="PostgreSQL $ASK_MAJOR, $(pg_show_position "$ASK_SYSID" "$ASK_TLI" "$ASK_LSN")"
-		if [ "$ASK_TLI" -lt "$LOCAL_TLI" ] || [ "$ASK_LSN" -lt "$LOCAL_LSN" ]; then
+		if ! pg_ask_upgraded_from; then
 			pg_use_major "$local_major"
-			park "$pgdata" "node 1 runs PostgreSQL $PG_MAJOR but its data is not past this replica's copy, so it is not an upgrade of it ($local_desc; node 1 $desc)"
+			park "$pgdata" "the primary runs PostgreSQL $PG_MAJOR ($desc) and does not say it was upgraded from data that contains this replica's copy ($local_desc)"
 		fi
-		pg_note "node 1 runs PostgreSQL $PG_MAJOR ($desc), upgraded from the data this replica's copy ($local_desc) came from; copying afresh"
+		upg_desc="PostgreSQL $UPG_MAJOR, $(pg_show_position "$UPG_SYSID" "$UPG_TLI" "$UPG_LSN")"
+		CONTAINS_HISTORY=$UPG_HISTORY
+		if [ "$UPG_MAJOR" -ne "$local_major" ] ||
+			! pg_contains "$UPG_SYSID" "$UPG_TLI" "$UPG_LSN" "$LOCAL_SYSID" "$LOCAL_TLI" "$LOCAL_LSN"; then
+			pg_use_major "$local_major"
+			park "$pgdata" "the primary runs PostgreSQL $PG_MAJOR ($desc), upgraded from data that does not contain this replica's copy (upgraded from $upg_desc; this replica $local_desc)"
+		fi
+		pg_note "the primary runs PostgreSQL $PG_MAJOR ($desc), upgraded from $upg_desc, which contains this replica's copy ($local_desc); copying afresh"
 		stop_server "$pgdata"
 		rm -rf "$pgdata"
 		rm -f "$PARKED"
@@ -966,35 +961,35 @@ start_replica() {
 		CONTAINS_HISTORY=$ASK_HISTORY
 		if pg_contains "$ASK_SYSID" "$ASK_TLI" "$ASK_LSN" "$LOCAL_SYSID" "$LOCAL_TLI" "$LOCAL_LSN"; then
 			rm -f "$PARKED"
-			pg_note "node 1 ($desc) contains this replica's data ($local_desc); keeping it"
+			pg_note "the primary ($desc) contains this replica's data ($local_desc); keeping it"
 			if catch_up "$pgdata" "$ASK_LSN"; then
 				follow "$pgdata"
 			fi
-			pg_warn "this replica cannot catch up from node 1 (the WAL it needs is gone); its data is contained in node 1's, so it seeds afresh"
+			pg_warn "this replica cannot catch up from the primary (the WAL it needs is gone); its data is contained in the primary's, so it copies afresh"
 			rm -rf "$pgdata"
 			seed_replica "$pgdata"
 			follow "$pgdata"
 		fi
-		reason="this replica holds data node 1 does not: this replica $local_desc, node 1 $desc"
+		reason="this replica holds data the primary does not: this replica $local_desc, the primary $desc"
 		if [ "$ASK_MAJOR" -lt "$local_major" ]; then
-			reason="this replica holds PostgreSQL $local_major data and node 1 runs the older PostgreSQL $ASK_MAJOR ($local_desc; node 1 $desc)"
+			reason="this replica holds PostgreSQL $local_major data and the primary runs the older PostgreSQL $ASK_MAJOR ($local_desc; the primary $desc)"
 		elif [ "$ASK_SYSID" != "$LOCAL_SYSID" ]; then
-			reason="this replica holds another cluster than node 1's (system $LOCAL_SYSID, $local_desc; node 1 system $ASK_SYSID)"
+			reason="this replica holds another cluster than the primary's (system $LOCAL_SYSID, $local_desc; the primary system $ASK_SYSID)"
 		fi
 		park "$pgdata" "$reason"
 		;;
 	*)
-		pg_warn "node 1 does not answer ($ASK_REASON); keeping this replica's data ($local_desc) and following node 1 when it is back"
+		pg_warn "the primary does not answer ($ASK_REASON); keeping this replica's data ($local_desc) and following the primary when it is back"
 		follow "$pgdata"
 		;;
 	esac
 }
 
-# Serves this replica's copy of an older major read-only, as a standby of node 1 on that
-# major's binaries, until node 1 answers on the major this node is set to; then stops it and
-# returns. The server runs as this script's child rather than in its place, so the script
-# can watch node 1; the stop signal reaches both, and the script then waits for the
-# server's fast shutdown. Its log is in $STATE_DIR/old-major.log.
+# Serves this replica's copy of an older major read-only, as a standby of the primary on
+# that major's binaries, until the primary answers on the major this machine is set to;
+# then stops it and returns. The server runs as this script's child rather than in its
+# place, so the script can ask the primary; the stop signal reaches both, and the script
+# then waits for the server's fast shutdown. Its log is in $STATE_DIR/old-major.log.
 serve_old_major() {
 	pgdata=$1
 	old=$2
@@ -1007,36 +1002,36 @@ serve_old_major() {
 	chown "$PG_OS_USER:" "$log"
 	if ! pg_as_postgres "$PG_BIN/pg_ctl" start -w -t 3600 -s -D "$pgdata" -l "$log"; then
 		trap - INT TERM HUP
-		pg_fail "this replica's PostgreSQL $old copy did not start: $(tail -n 3 "$log" | tr '\n' ' ')"
+		pg_hold "this replica's PostgreSQL $old copy did not start: $(tail -n 3 "$log" | tr '\n' ' ')"
 	fi
-	pg_warn "node 1 still runs PostgreSQL $old and this node is set to $PG_MAJOR: serving this replica's PostgreSQL $old copy read-only until node 1 has upgraded, then copying afresh"
+	pg_warn "the primary still runs PostgreSQL $old and this machine is set to $PG_MAJOR: serving this replica's PostgreSQL $old copy read-only until the primary has upgraded, then copying afresh"
 	rounds=0
 	while :; do
 		sleep "$SEED_INTERVAL" &
 		wait $! || true
-		pg_ask_peer "$WRITER"
+		pg_ask_peer "$PRIMARY_ENTRY"
 		if [ "$ASK_KIND" = data ]; then
 			if [ "$ASK_MAJOR" -gt "$PG_MAJOR" ]; then
 				stop_server "$pgdata"
 				trap - INT TERM HUP
-				refuse_newer "$ASK_MAJOR" "node 1 ($WRITER)"
+				refuse_newer "$ASK_MAJOR" "the primary ($PRIMARY_ENTRY)"
 			fi
 			[ "$ASK_MAJOR" -ne "$PG_MAJOR" ] || break
 		fi
 		if ! pg_running "$pgdata"; then
 			trap - INT TERM HUP
-			pg_fail "this replica's PostgreSQL $old copy stopped: $(tail -n 3 "$log" | tr '\n' ' ')"
+			pg_hold "this replica's PostgreSQL $old copy stopped: $(tail -n 3 "$log" | tr '\n' ' ')"
 		fi
 		rounds=$((rounds + 1))
 		if [ $((rounds % 60)) -eq 0 ]; then
-			pg_note "still serving the PostgreSQL $old copy; node 1: ${ASK_REASON:-PostgreSQL $ASK_MAJOR}"
+			pg_note "still serving the PostgreSQL $old copy; the primary: ${ASK_REASON:-PostgreSQL $ASK_MAJOR}"
 		fi
 	done
 	stop_server "$pgdata"
 	trap - INT TERM HUP
 }
 
-# Runs as a standby of node 1. Never returns.
+# Runs as a standby of the primary. Never returns.
 follow() {
 	write_config "$1" standby
 	pg_note "starting the replica"
@@ -1044,25 +1039,26 @@ follow() {
 }
 
 # Keeps the data, refuses to stream over it, and serves it read-only: an operator can read
-# it, a later node 1 can ask where it ends, and the readiness probe reports unready.
+# it, a later primary can ask where it ends, and the readiness probe reports unready.
 park() {
 	printf '%s\n' "$2" >"$PARKED"
-	pg_warn "PARKED: $2. The data is kept and served read-only; nothing streams into it. To discard it from this replica (it is moved aside, not deleted) and seed from node 1: touch $RELEASE_PARKED and restart the app"
+	pg_warn "PARKED: $2. The data is kept and served read-only; nothing streams into it. To discard it from this replica (it is moved aside, not deleted) and copy afresh from the primary: touch $RELEASE_PARKED and restart the app"
 	write_config "$1" parked
 	exec_postgres "$1"
 }
 
-# Streams from node 1 on a private postmaster until this replica holds node 1's position
-# as it was when asked. Fails when streaming does not get there within 120 s.
+# Streams from the primary on a private postmaster until this replica holds the primary's
+# position as it was when asked. Fails when streaming does not get there within 120 s
+# (the slot is missing WAL this replica needs, or the primary gave the slot up).
 catch_up() {
 	pgdata=$1
 	target=$2
 	timeout=120
 	write_config "$pgdata" standby
-	ensure_slot
+	ensure_slot || return 1
 	if ! start_private "$pgdata"; then
 		cat "$BOOTSTRAP_LOG" >&2
-		pg_fail "this replica's cluster did not start"
+		pg_hold "this replica's cluster did not start"
 	fi
 	deadline=$(($(date +%s) + timeout))
 	ok=no
@@ -1081,17 +1077,19 @@ catch_up() {
 	done
 	stop_server "$pgdata"
 	if [ "$ok" = yes ]; then
-		pg_note "streaming from node 1 and caught up to $(lsn_hex "$target")"
+		pg_note "streaming from the primary and caught up to $(lsn_hex "$target")"
 		return 0
 	fi
 	pg_warn "not caught up within ${timeout}s: $(grep -E 'FATAL|ERROR' "$BOOTSTRAP_LOG" | tail -n 2 | tr '\n' ' ')"
 	return 1
 }
 
-
-# Copies node 1 into an empty data directory. Until node 1 answers, the stand-in answers
-# for this node as empty, so a node 1 deciding whether anyone holds newer data does not
-# wait on a node that holds none.
+# Copies the primary into an empty data directory, creating this replica's slot on the
+# primary as part of the copy (pg_basebackup -C), after dropping an old slot of the same
+# name: one the primary gave up cannot be streamed from again, and a copy needs WAL from
+# its own start on. Until the primary answers, the stand-in answers for this machine as
+# empty, so a primary deciding whether anyone holds newer data does not wait on a machine
+# that holds none.
 seed_replica() {
 	pgdata=$1
 	log="$REPLICA_LOCAL/seed.log"
@@ -1099,57 +1097,52 @@ seed_replica() {
 	while :; do
 		standin_start
 		while :; do
-			pg_ask_peer "$WRITER"
+			pg_ask_peer "$PRIMARY_ENTRY"
 			if [ "$ASK_KIND" = data ]; then
 				[ "$PG_MAJOR_EXPLICIT" = yes ] || PG_MAJOR=$ASK_MAJOR
 				if [ "$ASK_MAJOR" -gt "$PG_MAJOR" ]; then
 					standin_stop
-					refuse_newer "$ASK_MAJOR" "node 1 ($WRITER)"
+					refuse_newer "$ASK_MAJOR" "the primary ($PRIMARY_ENTRY)"
 				fi
 				[ "$ASK_MAJOR" -ne "$PG_MAJOR" ] || break
-				ASK_REASON="it runs PostgreSQL $ASK_MAJOR and this node is set to $PG_MAJOR; node 1 moves after its replicas"
+				ASK_REASON="it runs PostgreSQL $ASK_MAJOR and this machine is set to $PG_MAJOR; the primary moves after its replicas"
 			fi
 			attempt=$((attempt + 1))
 			if [ $((attempt % 6)) -eq 1 ]; then
-				pg_note "waiting for node 1 to open before seeding ($ASK_REASON); this node answers as empty meanwhile"
+				pg_note "waiting for the primary to open before copying ($ASK_REASON); this machine answers as empty meanwhile"
 			fi
 			sleep "$SEED_INTERVAL"
 		done
 		standin_stop
 		pg_use_major "$PG_MAJOR"
 		prepare_dir "$pgdata"
-		slot_opt=""
-		if ensure_slot; then
-			slot_opt="-S $(slot_name "$PG_SLOT")"
-		fi
-		# shellcheck disable=SC2086 # slot_opt is two words or none
-		if pg_as_postgres "$PG_BIN/pg_basebackup" -D "$pgdata" -X stream --checkpoint=fast \
-			$slot_opt --no-password -d "$(writer_conninfo)" 2>"$log"; then
+		if drop_slot && pg_as_postgres "$PG_BIN/pg_basebackup" -D "$pgdata" -X stream --checkpoint=fast \
+			-C -S "$SLOT_NAME" --no-password -d "$(primary_conninfo)" 2>"$log"; then
 			break
 		fi
-		pg_warn "seeding from $WRITER failed, retrying in ${SEED_INTERVAL}s: $(tail -n 2 "$log" | tr '\n' ' ')"
+		pg_warn "copying from $PRIMARY_ENTRY failed, retrying in ${SEED_INTERVAL}s: $(tail -n 2 "$log" 2>/dev/null | tr '\n' ' ')"
 		rm -rf "$pgdata"
 		sleep "$SEED_INTERVAL"
 	done
 	rm -f "$log" "$pgdata/standby.signal"
 	sed -i '/^[[:space:]]*primary_conninfo[[:space:]]*=/d; /^[[:space:]]*primary_slot_name[[:space:]]*=/d' \
 		"$pgdata/postgresql.auto.conf" 2>/dev/null || true
-	pg_note "seeded from $WRITER"
+	pg_note "copied from $PRIMARY_ENTRY, holding slot $SLOT_NAME"
 	pg_local_position "$pgdata" || true
 }
 
 # ---------------------------------------------------------------------------------------
 # The stand-in: a throwaway cluster that answers a replication connection, and nothing
 # else, with cluster_name set to the empty marker. It never holds data, is never
-# reachable by the application role (there is none, and every rule but certificate
-# replication rejects), is stopped and deleted before this node seeds, and the
-# readiness probe fails while it exists.
+# reachable by any login (there is none, and every rule but certificate replication
+# rejects), is stopped and deleted before this machine copies, and the readiness probe
+# fails while it exists.
 
 standin_start() {
 	standin_stop
 	prepare_dir "$STANDIN_DIR"
 	if [ "$PG_HAVE_CA" != yes ]; then
-		pg_warn "no ca: the stand-in cannot authenticate node 1, so this node does not answer as empty"
+		pg_warn "no ca: the stand-in cannot authenticate the primary, so this machine does not answer as empty"
 		return 0
 	fi
 	data="$STANDIN_DIR/data"
@@ -1175,7 +1168,7 @@ standin_start() {
 		pg_warn "the stand-in did not start: $(tail -n 3 "$STANDIN_DIR/log" | tr '\n' ' ')"
 		return 0
 	}
-	pg_note "no cluster here: answering as empty until node 1 opens"
+	pg_note "no cluster here: answering as empty until the primary opens"
 }
 
 standin_stop() {
@@ -1187,15 +1180,15 @@ standin_stop() {
 
 # ---------------------------------------------------------------------------------------
 
+# Runs the server in this process's place. On a full data volume (pg_disk_check) it runs
+# with default_transaction_read_only for this start only: every transaction is read-only
+# unless a session asks otherwise, so the application's writes stop cleanly instead of
+# failing on a full disk.
 exec_postgres() {
-	# The watcher logs replication lag and states next to the server. It is detached from
-	# this process before the exec, so the postmaster never inherits it as a child.
-	(sh "$SCRIPT_DIR/watch-postgres.sh" "--pid=$$" "--slot=$PG_SLOT" "--version=$(cluster_major "$1")" \
-		"--pool=$CLUSTER_NAME" ${WRITER:+"--writer=$WRITER"} ${OPT_APP_ROOT:+"--app-root=$OPT_APP_ROOT"} \
-		${OPT_PORT:+"--port=$OPT_PORT"} ${OPT_SOCKET_DIR:+"--socket-dir=$OPT_SOCKET_DIR"} \
-		${OPT_OS_USER:+"--os-user=$OPT_OS_USER"} </dev/null &)
+	read_only=""
+	[ "${PG_READ_ONLY:-no}" != yes ] || read_only="-c default_transaction_read_only=on"
 	# The server writes its whole log to stderr. It goes through a FIFO to
-	# postgres-log.awk, which passes trouble on to stderr (a warning in the node log) and
+	# postgres-log.awk, which passes trouble on to stderr (a warning in the log) and
 	# everything else to stdout (information); see postgres-log.awk. The postmaster
 	# stays this process. fd 3 holds the FIFO open read-write while the two ends are
 	# opened, so neither open waits for the other, and is closed before the exec: from
@@ -1212,17 +1205,20 @@ exec_postgres() {
 		awk -f "$SCRIPT_DIR/postgres-log.awk" <"$fifo" 3<&- &
 	)
 	if [ "$(id -u)" -eq "$(id -u "$PG_OS_USER")" ]; then
-		exec env PATH="$PG_BIN:/usr/bin:/bin" "$PG_BIN/postgres" -D "$1" 2>"$fifo" 3<&-
+		# shellcheck disable=SC2086 # read_only is two words or none
+		exec env PATH="$PG_BIN:/usr/bin:/bin" "$PG_BIN/postgres" -D "$1" $read_only 2>"$fifo" 3<&-
 	fi
+	# shellcheck disable=SC2086 # read_only is two words or none
 	exec setpriv --reuid="$PG_OS_USER" --regid="$PG_OS_USER" --init-groups \
 		env HOME=/var/lib/postgresql PATH="$PG_BIN:/usr/bin:/bin" \
-		"$PG_BIN/postgres" -D "$1" 2>"$fifo" 3<&-
+		"$PG_BIN/postgres" -D "$1" $read_only 2>"$fifo" 3<&-
 }
 
 stage_tls
 stage_peers
+identify
 standin_stop
-if pg_is_writer; then
+if pg_is_primary; then
 	start_primary
 else
 	start_replica
