@@ -801,7 +801,7 @@ UPGRADE_GREP = ['upgrade:', 'postgres upgrade:', 'HOLD:', 'decided', 'copying', 
                 'PARKED', 'refused', 'older major']
 
 
-def upgrade(version='19'):
+def upgrade(version='19', settle='3600'):
     """Major upgrade under writes: save the pool naming a newer major. RPO 0, one writer outage
     (pg_upgrade --link on node 1); replicas copy afresh; every node ends on the new major; the
     shop data set is unchanged; ANALYZE and removal of the old major's packages follow."""
@@ -827,7 +827,7 @@ def upgrade(version='19'):
             m = majors()
             return len(m) == 3 and all(str(v).split('.')[0] == str(version) for v in m.values()) \
                 and all_streaming(3)
-        wait(all_new, 3600, 15, f'every node on {version} and streaming')
+        wait(all_new, int(settle), 15, f'every node on {version} and streaming')
         t_all = time.time()
         old = str(before.get(1, '')).split('.')[0]
 
