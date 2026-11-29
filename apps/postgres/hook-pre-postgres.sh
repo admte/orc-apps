@@ -28,7 +28,10 @@ PG_PHASE=hook_pre
 # shellcheck source=postgres-common.sh
 . "$SCRIPT_DIR/postgres-common.sh"
 
-CHECKPOINT_AFTER_MB=${CHECKPOINT_AFTER_MB:-64}
+PG_FLAGS="slot $PG_LOCAL_FLAGS"
+pg_parse_args "$@"
+pg_init
+CHECKPOINT_AFTER_MB=64
 
 # A replica keeps nothing durable here.
 if ! pg_is_writer; then
@@ -40,7 +43,12 @@ fi
 # durable root is not the database's yet: a capture now could become a restore point
 # older or emptier than what the replicas hold. Refusing skips this capture.
 if [ -e "$RECOVERING" ]; then
-	pg_fail "node 1 is still deciding or copying before it opens; skipping this capture"
+	pg_fail "node 1 is still deciding, copying or upgrading before it opens; skipping this capture"
+fi
+# A major upgrade in progress, or interrupted and not yet resumed: the durable root holds
+# two clusters sharing their files, which is no restore point.
+if [ -e "$UPGRADE_JOURNAL" ]; then
+	pg_fail "a major upgrade is in progress; skipping this capture"
 fi
 
 # No cluster in the durable root yet, or a writer that is not running: at rest already.
@@ -49,7 +57,9 @@ if [ ! -s "$PRIMARY_PGDATA/PG_VERSION" ]; then
 	exit 0
 fi
 
-if ! command -v setpriv >/dev/null 2>&1 || ! pg_running "$PRIMARY_PGDATA"; then
+# The tools of the major the cluster was made with.
+pg_bin_for "$(cluster_major "$PRIMARY_PGDATA")"
+if ! command -v setpriv >/dev/null 2>&1 || [ ! -x "$PG_BIN/psql" ] || ! pg_running "$PRIMARY_PGDATA"; then
 	sync
 	exit 0
 fi

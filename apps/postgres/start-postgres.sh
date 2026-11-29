@@ -72,6 +72,13 @@ PG_PHASE=start
 . "$SCRIPT_DIR/postgres-common.sh"
 # shellcheck source=postgres-position.sh
 . "$SCRIPT_DIR/postgres-position.sh"
+# shellcheck source=postgres-upgrade.sh
+. "$SCRIPT_DIR/postgres-upgrade.sh"
+
+PG_FLAGS="version slot pool writer peers db-name db-user db-password-file max-connections
+ca-file server-cert-file server-key-file client-cert-file client-key-file $PG_LOCAL_FLAGS"
+pg_parse_args "$@"
+pg_init
 
 pg_hold() {
 	pg_warn "HOLD: $*"
@@ -88,7 +95,7 @@ pg_fail() {
 # The bootstrap postmaster's log, in the app's own root rather than the distro's
 # /var/log/postgresql, which belongs to the package and may not exist.
 BOOTSTRAP_LOG="$APP_ROOT/bootstrap.log"
-SEED_INTERVAL=${SEED_INTERVAL:-10}
+SEED_INTERVAL=10
 # Set by stage_tls: whether a CA was supplied, which is what makes certificate
 # authentication -- and therefore replication -- possible.
 PG_HAVE_CA=no
@@ -250,18 +257,14 @@ peer_count() {
 	fi
 }
 
-# The peers list arrives as a file that may be withdrawn once the app has started, and a
-# later service-manager restart must still see it. So each start that is handed one
-# keeps a copy outside the durable root, and a start without one uses that copy.
+# Each start that is handed the peers list keeps a copy outside the durable root, and a
+# start without one (run by hand, or with the flag left out) uses that copy.
 stage_peers() {
 	mkdir -p "$STATE_DIR"
 	chmod 0755 "$STATE_DIR"
 	# awk ends every line with a newline, the last one included: the list arrives
 	# without a final one, and `read` drops a last line that has none.
-	if [ -n "${PEERS_FILE:-}" ] && [ -r "$PEERS_FILE" ]; then
-		tr -d '\r' <"$PEERS_FILE" | awk 'NF { print $1 }' >"$PEERS_CACHE.new"
-		mv -f "$PEERS_CACHE.new" "$PEERS_CACHE"
-	elif [ -n "${PEERS:-}" ]; then
+	if [ -n "$PEERS" ]; then
 		printf '%s\n' "$PEERS" | tr -d '\r' | awk 'NF { print $1 }' >"$PEERS_CACHE.new"
 		mv -f "$PEERS_CACHE.new" "$PEERS_CACHE"
 	fi
@@ -482,10 +485,15 @@ start_primary() {
 	prepare_dir "$PRIMARY_ROOT"
 	password=$(app_password)
 	promote=no
+	UPGRADE_FAILED=""
 
+	upgrade_resume
 	if [ -s "$pgdata/PG_VERSION" ]; then
-		have=$(tr -d '\r\n' <"$pgdata/PG_VERSION")
-		[ "$have" = "$PG_MAJOR" ] || pg_fail "the stored cluster is PostgreSQL $have; this app runs $PG_MAJOR and does not upgrade in place"
+		have=$(cluster_major "$pgdata")
+		refuse_newer "$have" "the stored cluster"
+		# Everything run on the stored cluster before an upgrade -- reading its position,
+		# replaying, promoting -- uses its own major's binaries.
+		pg_use_major "$have"
 		adopt_cluster "$pgdata"
 	fi
 
@@ -505,8 +513,28 @@ start_primary() {
 	fi
 
 	if [ ! -s "$pgdata/PG_VERSION" ]; then
+		pg_bin_for "$PG_MAJOR"
 		init_cluster "$pgdata" "$password"
 	fi
+
+	have=$(cluster_major "$pgdata")
+	# Without a version asked for, the data keeps the major it has, whatever it was copied
+	# from: nothing upgrades unasked.
+	[ "$PG_MAJOR_EXPLICIT" = yes ] || PG_MAJOR=$have
+	if [ "$have" -lt "$PG_MAJOR" ]; then
+		: >"$RECOVERING"
+		pg_use_major "$have"
+		if [ "$promote" = yes ]; then
+			# Existing data opens on a new timeline before anything else happens to it, on
+			# the major it was written with.
+			write_config "$pgdata" primary
+			: >"$pgdata/standby.signal"
+			open_session "$pgdata" "$password" yes
+			promote=no
+		fi
+		upgrade_cluster "$have" "$PG_MAJOR" || pg_warn "upgrade: NOT UPGRADED: $UPGRADE_FAILED; this node keeps serving PostgreSQL $have and tries again on its next restart"
+	fi
+	pg_bin_for "$(cluster_major "$pgdata")"
 
 	write_config "$pgdata" primary
 	[ "$promote" = no ] || : >"$pgdata/standby.signal"
@@ -514,8 +542,20 @@ start_primary() {
 	password=""
 	cluster_sysid "$pgdata" >"$WRITER_OPEN"
 	rm -f "$RECOVERING"
-	pg_note "starting the writer"
+	if [ -n "$UPGRADE_FAILED" ]; then
+		printf 'PostgreSQL %s is asked for and this node serves %s: %s\n' "$PG_MAJOR" "$have" "$UPGRADE_FAILED" >"$STATE_DIR/upgrade-failed"
+	else
+		rm -f "$STATE_DIR/upgrade-failed"
+	fi
+	pg_note "starting the writer (PostgreSQL $(cluster_major "$pgdata"))"
 	exec_postgres "$pgdata"
+}
+
+# Data, or a writer, of a newer major than the one asked for: a downgrade, which only a
+# dump and a restore can do. Held rather than attempted, and the data is left untouched.
+refuse_newer() {
+	[ "$1" -gt "$PG_MAJOR" ] || return 0
+	pg_fail "$2 is PostgreSQL $1 and this app is set to $PG_MAJOR: moving to an older major is refused, because it needs a dump and a restore (pg_dump on $1, restored into a new $PG_MAJOR database). Set the version back to $1 to keep running"
 }
 
 # A restored or crash-stopped cluster may carry a pid file from a postmaster that no
@@ -567,7 +607,10 @@ writer_decide() {
 		mkdir -p "$ask_dir"
 
 		have_local=no
+		LOCAL_MAJOR=0
 		if [ -s "$pgdata/PG_VERSION" ]; then
+			LOCAL_MAJOR=$(cluster_major "$pgdata")
+			pg_use_major "$LOCAL_MAJOR"
 			if pg_local_position "$pgdata"; then
 				have_local=yes
 				local_desc=$(pg_show_position "$LOCAL_SYSID" "$LOCAL_TLI" "$LOCAL_LSN")
@@ -591,18 +634,19 @@ writer_decide() {
 				report="$report; $peer: empty"
 				;;
 			data)
-				desc=$(pg_show_position "$ASK_SYSID" "$ASK_TLI" "$ASK_LSN")
+				refuse_newer "$ASK_MAJOR" "the data on $peer"
+				desc="PostgreSQL $ASK_MAJOR, $(pg_show_position "$ASK_SYSID" "$ASK_TLI" "$ASK_LSN")"
 				CONTAINS_HISTORY=$LOCAL_HISTORY
 				if [ "$have_local" = yes ] &&
-					pg_contains "$LOCAL_SYSID" "$LOCAL_TLI" "$LOCAL_LSN" "$ASK_SYSID" "$ASK_TLI" "$ASK_LSN"; then
+					pg_contains_major "$LOCAL_MAJOR" "$LOCAL_SYSID" "$LOCAL_TLI" "$LOCAL_LSN" "$ASK_MAJOR" "$ASK_SYSID" "$ASK_TLI" "$ASK_LSN"; then
 					report="$report; $peer: $desc, contained in this node's"
 				else
 					CONTAINS_HISTORY=$ASK_HISTORY
 					if [ "$have_local" = no ] ||
-						pg_contains "$ASK_SYSID" "$ASK_TLI" "$ASK_LSN" "$LOCAL_SYSID" "$LOCAL_TLI" "$LOCAL_LSN"; then
+						pg_contains_major "$ASK_MAJOR" "$ASK_SYSID" "$ASK_TLI" "$ASK_LSN" "$LOCAL_MAJOR" "$LOCAL_SYSID" "$LOCAL_TLI" "$LOCAL_LSN"; then
 						report="$report; $peer: $desc, newer"
 						candidates=$((candidates + 1))
-						echo "$peer $ASK_SYSID $ASK_TLI $ASK_LSN" >"$ask_dir/$candidates"
+						echo "$peer $ASK_MAJOR $ASK_SYSID $ASK_TLI $ASK_LSN" >"$ask_dir/$candidates"
 						printf '%s\n' "$ASK_HISTORY" >"$ask_dir/$candidates.history"
 					else
 						report="$report; $peer: $desc, DIVERGED from this node's data (not used)"
@@ -612,7 +656,7 @@ writer_decide() {
 			esac
 		done
 		if [ "$have_local" = yes ]; then
-			report="this node: $local_desc$report"
+			report="this node: PostgreSQL $LOCAL_MAJOR, $local_desc$report"
 		else
 			report="this node: no cluster$report"
 		fi
@@ -622,13 +666,13 @@ writer_decide() {
 		source="" conflict=no
 		i=1
 		while [ "$i" -le "$candidates" ]; do
-			read -r c_peer c_sysid c_tli c_lsn <"$ask_dir/$i"
+			read -r c_peer c_major c_sysid c_tli c_lsn <"$ask_dir/$i"
 			CONTAINS_HISTORY=$(cat "$ask_dir/$i.history")
 			all=yes
 			j=1
 			while [ "$j" -le "$candidates" ]; do
-				read -r _ o_sysid o_tli o_lsn <"$ask_dir/$j"
-				pg_contains "$c_sysid" "$c_tli" "$c_lsn" "$o_sysid" "$o_tli" "$o_lsn" || all=no
+				read -r _ o_major o_sysid o_tli o_lsn <"$ask_dir/$j"
+				pg_contains_major "$c_major" "$c_sysid" "$c_tli" "$c_lsn" "$o_major" "$o_sysid" "$o_tli" "$o_lsn" || all=no
 				j=$((j + 1))
 			done
 			if [ "$all" = yes ]; then
@@ -661,20 +705,22 @@ writer_decide() {
 		if [ "$forced" = yes ]; then
 			pg_warn "FORCED by $FORCE_START: going on without$unknown; writes only they hold are given up: $report"
 			if [ "$conflict" = yes ]; then
-				# Of candidates that diverged from each other, take the newest timeline,
-				# then the furthest position.
+				# Of candidates that diverged from each other, take the newest major, then
+				# the newest timeline, then the furthest position.
 				source=$(for f in "$ask_dir"/[0-9]*; do
 					case "$f" in *.history) continue ;; esac
-					read -r _ _ t l <"$f"
-					echo "$t $l $(basename "$f")"
-				done | sort -k1,1n -k2,2n | tail -n 1 | cut -d' ' -f3)
+					read -r _ m _ t l <"$f"
+					echo "$m $t $l $(basename "$f")"
+				done | sort -k1,1n -k2,2n -k3,3n | tail -n 1 | cut -d' ' -f4)
 			fi
 		else
 			pg_note "decided: $report"
 		fi
 
 		if [ -n "$source" ]; then
-			read -r c_peer c_sysid c_tli c_lsn <"$ask_dir/$source"
+			read -r c_peer c_major c_sysid c_tli c_lsn <"$ask_dir/$source"
+			# The copy is made with the source's own major.
+			pg_use_major "$c_major"
 			if [ "$have_local" = yes ]; then
 				pg_note "copying from $c_peer ($(pg_show_position "$c_sysid" "$c_tli" "$c_lsn"); this node $local_desc)"
 			else
@@ -777,6 +823,18 @@ SQL
 		pg_note "no password supplied this start; leaving the existing roles as they are"
 	fi
 	rm -f "$password_file"
+	ext_sql="$STATE_DIR/update_extensions.sql"
+	if [ "$status" -eq 0 ] && [ "$promote" = no ] && [ -s "$ext_sql" ]; then
+		# Written by pg_upgrade: ALTER EXTENSION ... UPDATE for each extension whose new
+		# major ships a newer version.
+		chown "$PG_OS_USER:" "$ext_sql"
+		if psql_local -v ON_ERROR_STOP=1 -d postgres -f "$ext_sql" >/dev/null 2>"$STATE_DIR/update_extensions.log"; then
+			pg_note "upgrade: extensions updated to the versions PostgreSQL $(cluster_major "$pgdata") ships"
+		else
+			pg_warn "upgrade: updating the extensions failed (run $ext_sql.done by hand): $(tail -n 2 "$STATE_DIR/update_extensions.log" | tr '\n' ' ')"
+		fi
+		mv -f "$ext_sql" "$ext_sql.done"
+	fi
 	[ "$status" -ne 0 ] || reconcile_slots || status=$?
 	stop_server "$pgdata"
 	if [ "$status" -ne 0 ]; then
@@ -826,7 +884,7 @@ SQL
 
 start_replica() {
 	pgdata=$REPLICA_PGDATA
-	[ -n "${WRITER:-}" ] || pg_fail "node $PG_SLOT is a replica: set WRITER to the host name of the writer (node 1)"
+	[ -n "$WRITER" ] || pg_fail "node $PG_SLOT is a replica: it needs --writer, the host name of the writer (node 1)"
 	pg_note "node $PG_SLOT: this node is a replica of $WRITER pgdata=$pgdata"
 	prepare_dir "$REPLICA_ROOT"
 	prepare_dir "$REPLICA_LOCAL"
@@ -843,7 +901,10 @@ start_replica() {
 	fi
 
 	have_local=no
+	local_major=0
 	if [ -s "$pgdata/PG_VERSION" ]; then
+		local_major=$(cluster_major "$pgdata")
+		pg_use_major "$local_major"
 		adopt_cluster "$pgdata"
 		if pg_local_position "$pgdata"; then
 			have_local=yes
@@ -863,11 +924,34 @@ start_replica() {
 		follow "$pgdata"
 	fi
 
-	local_desc=$(pg_show_position "$LOCAL_SYSID" "$LOCAL_TLI" "$LOCAL_LSN")
+	local_desc="PostgreSQL $local_major, $(pg_show_position "$LOCAL_SYSID" "$LOCAL_TLI" "$LOCAL_LSN")"
 	pg_ask_peer "$WRITER"
+	if [ "$ASK_KIND" = data ]; then
+		# Without a version asked for, a replica runs whatever major node 1 runs.
+		[ "$PG_MAJOR_EXPLICIT" = yes ] || PG_MAJOR=$ASK_MAJOR
+		refuse_newer "$ASK_MAJOR" "node 1 ($WRITER)"
+	fi
+	refuse_newer "$local_major" "this replica's copy"
+	if [ "$local_major" -lt "$PG_MAJOR" ]; then
+		# The major is moving up. Node 1 upgrades its own data; this copy is of the old
+		# major, which no newer server can stream into. Until node 1 runs the new major the
+		# copy keeps serving reads as it is, so this replica stays ready while node 1 waits
+		# its turn; then it is replaced by a fresh copy of the upgraded data, which contains
+		# everything it held (node 1 upgraded the data this copy was streamed from).
+		if [ "$ASK_KIND" != data ] || [ "$ASK_MAJOR" -ne "$PG_MAJOR" ]; then
+			serve_old_major "$pgdata" "$local_major"
+		fi
+		pg_note "node 1 runs PostgreSQL $PG_MAJOR, upgraded from the data this replica's copy ($local_desc) came from; copying afresh"
+		stop_server "$pgdata"
+		rm -rf "$pgdata"
+		rm -f "$PARKED"
+		pg_use_major "$PG_MAJOR"
+		seed_replica "$pgdata"
+		follow "$pgdata"
+	fi
 	case "$ASK_KIND" in
 	data)
-		desc=$(pg_show_position "$ASK_SYSID" "$ASK_TLI" "$ASK_LSN")
+		desc="PostgreSQL $ASK_MAJOR, $(pg_show_position "$ASK_SYSID" "$ASK_TLI" "$ASK_LSN")"
 		CONTAINS_HISTORY=$ASK_HISTORY
 		if pg_contains "$ASK_SYSID" "$ASK_TLI" "$ASK_LSN" "$LOCAL_SYSID" "$LOCAL_TLI" "$LOCAL_LSN"; then
 			rm -f "$PARKED"
@@ -881,7 +965,9 @@ start_replica() {
 			follow "$pgdata"
 		fi
 		reason="this replica holds data node 1 does not: this replica $local_desc, node 1 $desc"
-		if [ "$ASK_SYSID" != "$LOCAL_SYSID" ]; then
+		if [ "$ASK_MAJOR" -lt "$local_major" ]; then
+			reason="this replica holds PostgreSQL $local_major data and node 1 runs the older PostgreSQL $ASK_MAJOR ($local_desc; node 1 $desc)"
+		elif [ "$ASK_SYSID" != "$LOCAL_SYSID" ]; then
 			reason="this replica holds another cluster than node 1's (system $LOCAL_SYSID, $local_desc; node 1 system $ASK_SYSID)"
 		fi
 		park "$pgdata" "$reason"
@@ -891,6 +977,52 @@ start_replica() {
 		follow "$pgdata"
 		;;
 	esac
+}
+
+# Serves this replica's copy of an older major read-only, as a standby of node 1 on that
+# major's binaries, until node 1 answers on the major this node is set to; then stops it and
+# returns. The server runs as this script's child rather than in its place, so the script
+# can watch node 1; the stop signal reaches both, and the script then waits for the
+# server's fast shutdown. Its log is in $STATE_DIR/old-major.log.
+serve_old_major() {
+	pgdata=$1
+	old=$2
+	pg_use_major "$old"
+	write_config "$pgdata" standby
+	ensure_slot || true
+	trap 'stop_server "$pgdata"; exit 0' INT TERM HUP
+	log="$STATE_DIR/old-major.log"
+	: >"$log"
+	chown "$PG_OS_USER:" "$log"
+	if ! pg_as_postgres "$PG_BIN/pg_ctl" start -w -t 3600 -s -D "$pgdata" -l "$log"; then
+		trap - INT TERM HUP
+		pg_fail "this replica's PostgreSQL $old copy did not start: $(tail -n 3 "$log" | tr '\n' ' ')"
+	fi
+	pg_warn "node 1 still runs PostgreSQL $old and this node is set to $PG_MAJOR: serving this replica's PostgreSQL $old copy read-only until node 1 has upgraded, then copying afresh"
+	rounds=0
+	while :; do
+		sleep "$SEED_INTERVAL" &
+		wait $! || true
+		pg_ask_peer "$WRITER"
+		if [ "$ASK_KIND" = data ]; then
+			if [ "$ASK_MAJOR" -gt "$PG_MAJOR" ]; then
+				stop_server "$pgdata"
+				trap - INT TERM HUP
+				refuse_newer "$ASK_MAJOR" "node 1 ($WRITER)"
+			fi
+			[ "$ASK_MAJOR" -ne "$PG_MAJOR" ] || break
+		fi
+		if ! pg_running "$pgdata"; then
+			trap - INT TERM HUP
+			pg_fail "this replica's PostgreSQL $old copy stopped: $(tail -n 3 "$log" | tr '\n' ' ')"
+		fi
+		rounds=$((rounds + 1))
+		if [ $((rounds % 60)) -eq 0 ]; then
+			pg_note "still serving the PostgreSQL $old copy; node 1: ${ASK_REASON:-PostgreSQL $ASK_MAJOR}"
+		fi
+	done
+	stop_server "$pgdata"
+	trap - INT TERM HUP
 }
 
 # Runs as a standby of node 1. Never returns.
@@ -910,11 +1042,11 @@ park() {
 }
 
 # Streams from node 1 on a private postmaster until this replica holds node 1's position
-# as it was when asked. Fails when streaming does not get there within CATCH_UP_TIMEOUT.
+# as it was when asked. Fails when streaming does not get there within 120 s.
 catch_up() {
 	pgdata=$1
 	target=$2
-	timeout=${CATCH_UP_TIMEOUT:-120}
+	timeout=120
 	write_config "$pgdata" standby
 	ensure_slot
 	if ! start_private "$pgdata"; then
@@ -957,7 +1089,15 @@ seed_replica() {
 		standin_start
 		while :; do
 			pg_ask_peer "$WRITER"
-			[ "$ASK_KIND" != data ] || break
+			if [ "$ASK_KIND" = data ]; then
+				[ "$PG_MAJOR_EXPLICIT" = yes ] || PG_MAJOR=$ASK_MAJOR
+				if [ "$ASK_MAJOR" -gt "$PG_MAJOR" ]; then
+					standin_stop
+					refuse_newer "$ASK_MAJOR" "node 1 ($WRITER)"
+				fi
+				[ "$ASK_MAJOR" -ne "$PG_MAJOR" ] || break
+				ASK_REASON="it runs PostgreSQL $ASK_MAJOR and this node is set to $PG_MAJOR; node 1 moves after its replicas"
+			fi
 			attempt=$((attempt + 1))
 			if [ $((attempt % 6)) -eq 1 ]; then
 				pg_note "waiting for node 1 to open before seeding ($ASK_REASON); this node answers as empty meanwhile"
@@ -965,6 +1105,7 @@ seed_replica() {
 			sleep "$SEED_INTERVAL"
 		done
 		standin_stop
+		pg_use_major "$PG_MAJOR"
 		prepare_dir "$pgdata"
 		slot_opt=""
 		if ensure_slot; then
@@ -1038,7 +1179,10 @@ standin_stop() {
 exec_postgres() {
 	# The watcher logs replication lag and states next to the server. It is detached from
 	# this process before the exec, so the postmaster never inherits it as a child.
-	(sh "$SCRIPT_DIR/watch-postgres.sh" "$$" </dev/null &)
+	(sh "$SCRIPT_DIR/watch-postgres.sh" "--pid=$$" "--slot=$PG_SLOT" "--version=$(cluster_major "$1")" \
+		"--pool=$CLUSTER_NAME" ${WRITER:+"--writer=$WRITER"} ${OPT_APP_ROOT:+"--app-root=$OPT_APP_ROOT"} \
+		${OPT_PORT:+"--port=$OPT_PORT"} ${OPT_SOCKET_DIR:+"--socket-dir=$OPT_SOCKET_DIR"} \
+		${OPT_OS_USER:+"--os-user=$OPT_OS_USER"} </dev/null &)
 	# The server writes its whole log to stderr. It goes through a FIFO to
 	# postgres-log.awk, which passes trouble on to stderr (a warning in the node log) and
 	# everything else to stdout (information); see postgres-log.awk. The postmaster
