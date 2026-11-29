@@ -4,6 +4,23 @@ annotations:
   org.opencontainers.image.description: PostgreSQL database for your apps.
   org.opencontainers.image.source: https://www.postgresql.org
 config:
+  # The version is the PostgreSQL major. postgresql.org lists every major with whether it
+  # is still supported; the source can read only one field, so "supported" is approximated
+  # by the five newest majors, which is how many the project supports at once (five years
+  # each, one new major a year). Majors before 10 were two-part ("9.6") and are dropped by
+  # the pattern.
+  versions:
+    source: json
+    url: https://www.postgresql.org/versions.json
+    field: major
+    filter:
+      pattern: '^[1-9][0-9]+$'
+      sort: numeric
+      limit: 5
+  # The newest major whose first fix release (x.1) has shipped. Discovery cannot read that
+  # from the source, so it is set here and moves by hand. Kept equal to PG_DEFAULT_MAJOR in
+  # postgres-common.sh, which is what an install with no version gets.
+  default_version: "18"
   params:
     type: object
     required: [db_password]
