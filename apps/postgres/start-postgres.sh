@@ -936,7 +936,18 @@ start_replica() {
 		# copy does. Anything else -- the primary forced onto a new, empty database, or
 		# upgraded from other data -- parks, keeping the copy.
 		desc="PostgreSQL $ASK_MAJOR, $(pg_show_position "$ASK_SYSID" "$ASK_TLI" "$ASK_LSN")"
-		if ! pg_ask_upgraded_from; then
+		attempt=0
+		while :; do
+			rc=0
+			pg_ask_upgraded_from || rc=$?
+			[ "$rc" -eq 2 ] || break
+			attempt=$((attempt + 1))
+			if [ $((attempt % 6)) -eq 1 ]; then
+				pg_warn "the primary runs PostgreSQL $PG_MAJOR but did not answer what its data was upgraded from ($UPG_REASON); asking again every ${SEED_INTERVAL}s"
+			fi
+			sleep "$SEED_INTERVAL"
+		done
+		if [ "$rc" -ne 0 ]; then
 			pg_use_major "$local_major"
 			park "$pgdata" "the primary runs PostgreSQL $PG_MAJOR ($desc) and does not say it was upgraded from data that contains this replica's copy ($local_desc)"
 		fi
