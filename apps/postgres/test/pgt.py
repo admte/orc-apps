@@ -804,7 +804,7 @@ UPGRADE_GREP = ['upgrade:', 'postgres upgrade:', 'HOLD:', 'decided', 'copying', 
 def upgrade(version='19', settle='3600'):
     """Major upgrade under writes: save the pool naming a newer major. RPO 0, one writer outage
     (pg_upgrade --link on node 1); replicas copy afresh; every node ends on the new major; the
-    shop data set is unchanged; ANALYZE and removal of the old major's packages follow."""
+    shop data set is unchanged."""
     tag = f'up{version}-{int(time.time())}'
     sum0 = checksum()
     before = majors()
@@ -829,13 +829,7 @@ def upgrade(version='19', settle='3600'):
                 and all_streaming(3)
         wait(all_new, int(settle), 15, f'every node on {version} and streaming')
         t_all = time.time()
-        old = str(before.get(1, '')).split('.')[0]
-
-        def old_gone():
-            code, out = ssh(1, f"dpkg-query -W -f '${{db:Status-Abbrev}}' postgresql-{old} 2>/dev/null || true")
-            return not out.strip().startswith('ii')
-        wait(old_gone, 1800, 20, f'postgresql-{old} removed on node 1')
-        t_rm = time.time()
+        # The app never removes the old major's packages any more; nothing to wait for.
     except Exception as e:  # noqa: BLE001 - one-way change: always record what was seen
         errors.append(str(e)[:300])
         say('ERROR', e)
