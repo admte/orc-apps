@@ -17,7 +17,7 @@ Environment:
 
 usage: pgt.py push | nodes | load SCALE | checksum | sh SLOT CMD | wstart TAG | wstop TAG |
               verify TAG | rp | <scenario> [args]
-Scenarios: s1 s2agent s2reboot s3 s4 s5 s6 s7 s9 s15 s17 s18 s19 lag
+Scenarios: s1 s2agent s2reboot s3 s4 s5 s6 s7 s9 s15 s17 s18 s19 lag upgrade downgrade s5off
 """
 import json
 import os
@@ -419,7 +419,7 @@ def s15():
     apps = p['apps']
     for a in apps:
         if a['name'].startswith('postgres'):
-            a['params']['password'] = new
+            a['params']['db_password'] = new
     put_pool({'apps': apps})
     say('password param changed; pool version', pool()['version'])
     wait(lambda: any('pwfile=' + D + '/pw.alt' in x for x in ev(tag)), 900, 5, 'writer on new password')
@@ -582,6 +582,66 @@ def s5():
                                                               'decision': decided[-4:]})
 
 
+def s5off(hold='600'):
+    """Cloud writer powered off from inside the guest (sysrq o) in a pool of 3: the machine stays
+    at the provider, powered off. The node and the pool must warn that it is powered off at the
+    provider and it must not be replaced. After HOLD seconds it is terminated; its replacement
+    takes slot 1, copies from the freshest replica and writes resume with RPO 0."""
+    tag = f's5off-{int(time.time())}'
+    n0 = slot_node(1)
+    wstart(tag)
+    time.sleep(30)
+    sysrq_off(n0['id'])
+    t_off = time.time() + 3
+    say('sysrq power-off of node 1', n0['name'])
+    wait_down(tag, 180)
+    first_node_warn = first_pool_warn = None
+    replaced_early = []
+    samples = []
+    end = t_off + int(hold)
+    while time.time() < end:
+        try:
+            cur = [x for x in nodes(all_states=True) if x['id'] == n0['id']]
+            p = pool()
+            nw = cur[0].get('warnings') if cur else None
+            pw = p.get('warnings')
+            el = round(time.time() - t_off)
+            if nw and first_node_warn is None:
+                first_node_warn = {'after_s': el, 'warnings': nw}
+                say('node warning', nw)
+            if pw and first_pool_warn is None:
+                first_pool_warn = {'after_s': el, 'warnings': pw}
+                say('pool warning', pw)
+            others = [x['name'] for x in nodes() if x.get('pool_slot') == 1 and x['id'] != n0['id']]
+            if others:
+                replaced_early = others
+            samples.append({'t': el, 'state': cur[0]['state'] if cur else 'gone', 'node_warn': nw,
+                            'pool_warn': pw, 'slot1_others': others})
+        except Exception as e:  # noqa: BLE001
+            say('poll error', e)
+        time.sleep(30)
+    t_term = time.time()
+    api('POST', f"/api/nodes/{n0['id']}/terminate", {'reason': 'pg harness S5 powered-off writer'})
+    say('terminated', n0['name'])
+    errors = []
+    try:
+        wait_outage_over(tag, 2400)
+    except TimeoutError as e:
+        errors.append(str(e))
+    t_up = time.time()
+    time.sleep(10)
+    wstop(tag)
+    n1 = slot_node(1)
+    decided = node_logs(n1['id'], '40m', ['postgres start:'], secs=30) if n1 else []
+    v = verify(tag)
+    return judge('S5 writer powered off at provider (cloud, pool of 3)', v, 10**6,
+                 extra={'node_before': n0['name'], 'node_after': n1 and n1['name'],
+                        'first_node_warning': first_node_warn, 'first_pool_warning': first_pool_warn,
+                        'replaced_before_terminate': replaced_early, 'hold_s': int(hold),
+                        'terminate_to_writes_s': round(t_up - t_term, 1), 'samples': samples[::4] + samples[-1:],
+                        'decision': decided[-6:], 'errors': errors})
+
+
 PROBE = r'''
 import socket,ssl,struct,sys
 host=sys.argv[1]; port=int(sys.argv[2]) if len(sys.argv)>2 else 5432
@@ -674,7 +734,7 @@ def s9(grow_to='12'):
                 'after': out.strip(), 'full_logs': full_logs[-15:], 'checksum': checksum()})
 
 
-def lag_load(rows=3_000_000, pad=2000):
+def lag_load(rows=1_000_000, pad=2000):
     """One big INSERT on the writer (WAL burst) from the client, as a unit."""
     sql = (f"INSERT INTO ledger(id,writer,pad) SELECT 9000000000000000000-g,'lag',repeat(md5(g::text),{pad // 32}) "
            f"FROM generate_series(1,{rows}) g")
@@ -684,8 +744,11 @@ def lag_load(rows=3_000_000, pad=2000):
     assert code == 0, out
 
 
-def lag(rows='3000000', secs='240'):
-    """WAL burst on the writer; sample replica lag on node 1 and look for the lag warning."""
+def lag(rows='1000000', secs='240'):
+    """WAL burst on the writer; sample replica lag on node 1 and look for the lag warning.
+
+    ROWS x ~2 KB lands on the writer as heap plus WAL: 3M rows (6 GB) filled a 10 GiB App-data
+    volume, so the default is 1M (~2 GB)."""
     tag = f'lag-{int(time.time())}'
     t0 = time.time()
     wstart(tag)
@@ -714,7 +777,142 @@ def lag(rows='3000000', secs='240'):
                    'pass': (sustained < 1) or any('WARNING' in x for x in lines)})
 
 
-SCENARIOS = {'lag', 's9', 's1', 's2agent', 's2reboot', 's3', 's4', 's5', 's6', 's7', 's15', 's17', 's18', 's19'}
+def majors():
+    """{slot: server_version} of every online node, read over the local socket."""
+    out = {}
+    for n in nodes():
+        if n['state'] != 'online' or n.get('baking'):
+            continue
+        code, v = nexec(n['id'], 'sudo -u postgres psql -X -tAc "show server_version" -h /var/run/postgresql')
+        out[n.get('pool_slot')] = v.strip() if code == 0 else f'ERR {v.strip()[-80:]}'
+    return out
+
+
+def set_version(version):
+    p = pool()
+    apps = p['apps']
+    for a in apps:
+        if a['name'].startswith('postgres'):
+            a['version'] = version
+    return put_pool({'apps': apps})
+
+
+UPGRADE_GREP = ['upgrade:', 'postgres upgrade:', 'HOLD:', 'decided', 'copying', 'streaming from', 'parked',
+                'PARKED', 'refused', 'older major']
+
+
+def upgrade(version='19'):
+    """Major upgrade under writes: save the pool naming a newer major. RPO 0, one writer outage
+    (pg_upgrade --link on node 1); replicas copy afresh; every node ends on the new major; the
+    shop data set is unchanged; ANALYZE and removal of the old major's packages follow."""
+    tag = f'up{version}-{int(time.time())}'
+    sum0 = checksum()
+    before = majors()
+    say('before', before, 'checksum', sum0)
+    wstart(tag)
+    time.sleep(20)
+    t0 = time.time()
+    r = set_version(version)
+    say('pool version', r.get('version'), 'apps', [(a['name'], a.get('version')) for a in r.get('apps', [])])
+    errors = []
+    t_down = t_up = t_all = t_rm = None
+    try:
+        wait_down(tag, 2400)
+        t_down = time.time()
+        wait_outage_over(tag, 2400)
+        t_up = time.time()
+        say('writes back after', round(t_up - t0), 's from save')
+
+        def all_new():
+            m = majors()
+            return len(m) == 3 and all(str(v).split('.')[0] == str(version) for v in m.values()) \
+                and all_streaming(3)
+        wait(all_new, 3600, 15, f'every node on {version} and streaming')
+        t_all = time.time()
+        old = str(before.get(1, '')).split('.')[0]
+
+        def old_gone():
+            code, out = ssh(1, f"dpkg-query -W -f '${{db:Status-Abbrev}}' postgresql-{old} 2>/dev/null || true")
+            return not out.strip().startswith('ii')
+        wait(old_gone, 1800, 20, f'postgresql-{old} removed on node 1')
+        t_rm = time.time()
+    except Exception as e:  # noqa: BLE001 - one-way change: always record what was seen
+        errors.append(str(e)[:300])
+        say('ERROR', e)
+    time.sleep(10)
+    wstop(tag)
+    v = verify(tag)
+    sum1 = checksum()
+    logs = {}
+    for n in nodes():
+        logs[n.get('pool_slot')] = node_logs(n['id'], f'{int(time.time() - t0) + 120}s', UPGRADE_GREP, secs=40)[-40:]
+    pkgs = {}
+    for n in nodes():
+        if n['state'] == 'online':
+            pkgs[n.get('pool_slot')] = nexec(n['id'], "dpkg-query -W -f '${Package} ${Version} ${db:Status-Abbrev}\\n' "
+                                                      "'postgresql-1*' 2>/dev/null | grep -v '^postgresql-1[0-9]*-' ")[1].strip()
+
+    def rel(t):
+        return round(t - t0, 1) if t else None
+    return judge(f'major upgrade to {version} under writes', v, 900,
+                 extra={'before': before, 'after': majors(), 'dataset_intact': sum0 == sum1, 'checksum': sum1,
+                        'save_to_first_fail_s': rel(t_down), 'save_to_writes_back_s': rel(t_up),
+                        'save_to_all_new_streaming_s': rel(t_all), 'save_to_old_removed_s': rel(t_rm),
+                        'errors': errors, 'logs': logs, 'packages': pkgs})
+
+
+def downgrade(version='18', back='19', watch='600'):
+    """Save the pool naming an older major: the save is refused, or the start HOLDs with the
+    documented message and no data is touched. Then the newer major is put back."""
+    tag = f'down{version}-{int(time.time())}'
+    sum0 = checksum()
+    wstart(tag)
+    time.sleep(15)
+    t0 = time.time()
+    try:
+        r = set_version(version)
+        refused = None
+        say('saved', r.get('version'))
+    except RuntimeError as e:
+        refused = str(e)
+        say('save refused', refused)
+    seen = []
+    if refused is None:
+        end = time.time() + int(watch)
+        while time.time() < end:
+            hold = []
+            for n in nodes():
+                hold += node_logs(n['id'], f'{int(time.time() - t0) + 60}s', ['HOLD:', 'older major'], secs=10)
+            if hold:
+                seen = hold
+                break
+            time.sleep(20)
+        say('hold lines', seen[-4:])
+        p = pool()
+        state = {'park_reason': p.get('park_reason'), 'warnings': p.get('warnings'), 'majors': majors(),
+                 'nodes': [(n['name'], n.get('pool_slot'), n['state'], n.get('warnings')) for n in nodes()]}
+        r = set_version(back)
+        say('put back', back, r.get('version'))
+        try:
+            wait(lambda: writer_state(tag) == 'up' and len(majors()) == 3 and all_streaming(3), 2400, 15, 'settled')
+        except TimeoutError as e:
+            say(e)
+    else:
+        state = {'majors': majors()}
+    time.sleep(10)
+    wstop(tag)
+    v = verify(tag)
+    sum1 = checksum()
+    ok = (refused is not None or any('older major is refused' in x for x in seen)) and v['lost_acked'] == 0 \
+        and sum0 == sum1
+    return record({'scenario': f'downgrade to {version} refused', 'pass': ok, 'refused_at_save': refused,
+                   'hold_lines': seen[-6:], 'state_while_held': state, 'after': majors(),
+                   'rpo_rows': v['lost_acked'], 'rto_s': rto_max(v), 'outages': v['outages'],
+                   'dataset_intact': sum0 == sum1})
+
+
+SCENARIOS = {'lag', 's9', 's1', 's2agent', 's2reboot', 's3', 's4', 's5', 's6', 's7', 's15', 's17', 's18', 's19',
+             'upgrade', 'downgrade', 's5off'}
 
 
 def main():
@@ -738,6 +936,8 @@ def main():
         wstop(a[1])
     elif cmd == 'verify':
         print(json.dumps(verify(a[1])))
+    elif cmd == 'majors':
+        print(json.dumps(majors()))
     elif cmd == 'rp':
         print(latest_rp())
     elif cmd in SCENARIOS:
