@@ -52,6 +52,7 @@ pg_usage_error() {
 }
 
 pg_parse_args() {
+	flags=" $(printf '%s' "$PG_FLAGS" | tr '\n\t' '  ') "
 	for arg; do
 		case $arg in
 		--help)
@@ -64,7 +65,7 @@ pg_parse_args() {
 		name=${arg%%=*}
 		name=${name#--}
 		value=${arg#*=}
-		case " $PG_FLAGS " in
+		case "$flags" in
 		*" $name "*) ;;
 		*) pg_usage_error "unknown flag: --$name" ;;
 		esac

@@ -940,8 +940,19 @@ start_replica() {
 		# everything it held (node 1 upgraded the data this copy was streamed from).
 		if [ "$ASK_KIND" != data ] || [ "$ASK_MAJOR" -ne "$PG_MAJOR" ]; then
 			serve_old_major "$pgdata" "$local_major"
+			pg_local_position "$pgdata" || true
+			local_desc="PostgreSQL $local_major, $(pg_show_position "$LOCAL_SYSID" "$LOCAL_TLI" "$LOCAL_LSN")"
 		fi
-		pg_note "node 1 runs PostgreSQL $PG_MAJOR, upgraded from the data this replica's copy ($local_desc) came from; copying afresh"
+		# pg_upgrade carries the timeline over and starts the new cluster's WAL past the old
+		# one's end, so node 1's upgraded data sits at or past everything this copy holds.
+		# Anything else (a node 1 forced onto a new, empty database) is not an upgrade of
+		# this copy's data, and the copy is kept.
+		desc="PostgreSQL $ASK_MAJOR, $(pg_show_position "$ASK_SYSID" "$ASK_TLI" "$ASK_LSN")"
+		if [ "$ASK_TLI" -lt "$LOCAL_TLI" ] || [ "$ASK_LSN" -lt "$LOCAL_LSN" ]; then
+			pg_use_major "$local_major"
+			park "$pgdata" "node 1 runs PostgreSQL $PG_MAJOR but its data is not past this replica's copy, so it is not an upgrade of it ($local_desc; node 1 $desc)"
+		fi
+		pg_note "node 1 runs PostgreSQL $PG_MAJOR ($desc), upgraded from the data this replica's copy ($local_desc) came from; copying afresh"
 		stop_server "$pgdata"
 		rm -rf "$pgdata"
 		rm -f "$PARKED"

@@ -115,6 +115,8 @@ analyze_after_upgrade() {
 # of that major: what the start phase needed to read old data, or what an upgrade left.
 remove_unused_majors() {
 	[ "$(id -u)" -eq 0 ] && [ -d "$MAJORS_DIR" ] || return 0
+	# A writer still on the old major after a failed upgrade needs both on its next try.
+	[ ! -e "$STATE_DIR/upgrade-failed" ] || return 0
 	used=$(find "$APP_ROOT" -maxdepth 5 -name PG_VERSION -exec cat {} + 2>/dev/null | sort -u)
 	for f in "$MAJORS_DIR"/*; do
 		[ -e "$f" ] || continue
