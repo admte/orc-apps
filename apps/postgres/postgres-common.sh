@@ -353,9 +353,10 @@ pg_df_kb() {
 	df -Pk "$1" 2>/dev/null | awk 'NR == 2 { print $2, $4 }'
 }
 
-# The mount point holding $1.
-pg_mount_of() {
-	df -P "$1" 2>/dev/null | awk 'NR == 2 { print $6 }'
+# The device of the file system holding $1: the same for every directory of one file
+# system, however each was mounted (a bind mount of a directory keeps its device).
+pg_device_of() {
+	stat -L -c %d "$1" 2>/dev/null
 }
 
 # Makes the reserve file $1 of $2 KiB, with its blocks allocated: a sparse file would
@@ -378,7 +379,7 @@ pg_disk_check() {
 	PG_READ_ONLY=no
 	mkdir -p "$RESERVE_ROOT" "$STATE_DIR"
 	rm -f "$RESERVE_FILE.new"
-	if [ "$(pg_mount_of "$RESERVE_ROOT")" != "$(pg_mount_of "$1")" ]; then
+	if [ "$(pg_device_of "$RESERVE_ROOT")" != "$(pg_device_of "$1")" ]; then
 		rm -f "$RESERVE_FILE" "$DISK_FULL"
 		pg_note "no disk reserve: $RESERVE_ROOT is not on the file system of $1"
 		return 0

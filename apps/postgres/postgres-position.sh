@@ -264,12 +264,19 @@ drop_slot() {
 }
 
 # What an upgraded primary's data was upgraded from, which it publishes as a setting (see
-# postgres-upgrade.sh): sets UPG_MAJOR UPG_SYSID UPG_TLI UPG_LSN and UPG_HISTORY ("tli
-# switchpoint" lines), and returns 0; or returns 1 when the primary publishes none (it was
-# never upgraded, or by an app that did not publish it) or did not answer.
+# postgres-upgrade.sh). Sets UPG_MAJOR UPG_SYSID UPG_TLI UPG_LSN and UPG_HISTORY ("tli
+# switchpoint" lines) and returns 0; returns 1 when the primary answers that it publishes
+# none (it was not upgraded by this app) or something unreadable; returns 2, with
+# UPG_REASON, when the primary did not answer at all, which says nothing either way.
 pg_ask_upgraded_from() {
-	UPG_MAJOR="" UPG_SYSID="" UPG_TLI="" UPG_LSN="" UPG_HISTORY=""
-	out=$(primary_command "SHOW $UPGRADED_FROM_SETTING") || return 1
+	UPG_MAJOR="" UPG_SYSID="" UPG_TLI="" UPG_LSN="" UPG_HISTORY="" UPG_REASON=""
+	if ! out=$(primary_command "SHOW $UPGRADED_FROM_SETTING"); then
+		case "$out" in
+		*"unrecognized configuration parameter"*) return 1 ;;
+		esac
+		UPG_REASON=$(printf '%s' "$out" | tr '\n' ' ' | sed 's/^psql: //; s/  */ /g')
+		return 2
+	fi
 	parse_upgraded_from "$out"
 }
 
