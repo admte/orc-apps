@@ -40,7 +40,7 @@ pw = None
 for f in (f'{D}/pw', f'{D}/pw.alt'):
     try:
         cand = open(f).read().strip()
-        c = psycopg2.connect(host=host, user='app', dbname='app', password=cand, sslmode='require',
+        c = psycopg2.connect(host=host, user='admin', dbname='app', password=cand, sslmode='require',
                              connect_timeout=5)
         pw = cand
         break

@@ -46,7 +46,7 @@ def run(h):
                 e2 = None
                 for pw in pws():
                     try:
-                        conn = psycopg2.connect(host=h, user='app', dbname='app', password=pw, sslmode='require',
+                        conn = psycopg2.connect(host=h, user='admin', dbname='app', password=pw, sslmode='require',
                                                 connect_timeout=2, keepalives=1, keepalives_idle=2,
                                                 keepalives_interval=1, keepalives_count=2, tcp_user_timeout=2000)
                         break

@@ -23,7 +23,18 @@ echo "postgres (PostgreSQL) $m"
 S
 		cat >"$d/pg_controldata" <<'S'
 #!/bin/sh
+echo "Database system identifier:           7300000000000000001"
+echo "Latest checkpoint's TimeLineID:       3"
+echo "Latest checkpoint's REDO location:    0/5000028"
+echo "Minimum recovery ending location:     0/0"
+echo "Min recovery ending loc's timeline:   0"
+echo "Bytes per WAL segment:                16777216"
+echo "WAL block size:                       8192"
 echo "Data page checksum version:           1"
+S
+		cat >"$d/pg_waldump" <<'S'
+#!/bin/sh
+exit 0
 S
 		cat >"$d/initdb" <<S
 #!/bin/sh
@@ -56,6 +67,9 @@ setup() {
 	: >"$R/primary/pgdata/global/pg_control"
 	echo data >"$R/primary/pgdata/base/rel1"
 	echo "shared_preload_libraries = 'x'" >"$R/primary/pgdata/postgresql.auto.conf"
+	mkdir -p "$R/primary/pgdata/pg_wal"
+	printf '1\t0/1000000\tno recovery target specified\n2\t0/3000000\tno recovery target specified\n' \
+		>"$R/primary/pgdata/pg_wal/00000003.history"
 }
 
 # Runs a function of the module in a fresh shell, as start would.
@@ -64,11 +78,13 @@ run() {
 		SCRIPT_DIR="$T/stubscripts"
 		PG_PHASE=start
 		. "$APP/postgres-common.sh"
+		. "$APP/postgres-position.sh"
 		. "$APP/postgres-upgrade.sh"
 		pg_bin_of() { echo "$T/bin/$1"; }
 		OPT_APP_ROOT="$R" OPT_OS_USER=$(id -un)
 		PG_VERSION_ARG=18
 		pg_init
+		pg_init_major
 		BOOTSTRAP_LOG="$R/bootstrap.log"
 		: >"$BOOTSTRAP_LOG"
 		prepare_dir() { mkdir -p "$1"; }
@@ -92,10 +108,14 @@ openable() { # one cluster, of major $1, nothing half-done
 
 setup
 out=$(run upgrade_cluster 17 18 2>&1); rc=$?
-if [ $rc -eq 0 ] && openable 18 && [ -e "$R/primary/pgdata/orc-analyze-pending" ] &&
+if [ $rc -eq 0 ] && openable 18 && [ ! -e "$R/primary/pgdata/orc-analyze-pending" ] &&
 	[ -s "$R/state/update_extensions.sql" ] && grep -q 'shared_preload' "$R/primary/pgdata/postgresql.auto.conf" &&
 	grep -q -- '--data-checksums' "$R/primary/pgdata/initdb.args"; then ok "upgrade succeeds, swaps, cleans up"; else bad "upgrade: rc=$rc $out"; fi
 echo "$out" | grep -q 'step 6/6' && ok "each step logged" || bad "steps not logged"
+want="17 7300000000000000001 3 83886120,1 16777216,2 50331648"
+[ "$(cat "$R/primary/pgdata/orc-upgraded-from" 2>/dev/null)" = "$want" ] &&
+	ok "the upgraded cluster names the data it was upgraded from" ||
+	bad "upgraded-from: '$(cat "$R/primary/pgdata/orc-upgraded-from" 2>/dev/null)', want '$want'"
 
 for f in check link initdb start; do
 	setup
@@ -143,16 +163,16 @@ openable 17 && ok "resume of 'building' before linking rolls back" || bad "resum
 
 # Too little space.
 setup
-out=$( (SCRIPT_DIR="$T/stubscripts"; PG_PHASE=start; . "$APP/postgres-common.sh"; . "$APP/postgres-upgrade.sh"
-	UPGRADE_MIN_FREE_MB=999999999; pg_bin_of() { echo "$T/bin/$1"; }; OPT_APP_ROOT="$R"; OPT_OS_USER=$(id -un); PG_VERSION_ARG=18; pg_init
+out=$( (SCRIPT_DIR="$T/stubscripts"; PG_PHASE=start; . "$APP/postgres-common.sh"; . "$APP/postgres-position.sh"; . "$APP/postgres-upgrade.sh"
+	UPGRADE_MIN_FREE_MB=999999999; pg_bin_of() { echo "$T/bin/$1"; }; OPT_APP_ROOT="$R"; OPT_OS_USER=$(id -un); PG_VERSION_ARG=18; pg_init; pg_init_major
 	upgrade_cluster 17 18; echo "rc=$? $UPGRADE_FAILED") 2>&1)
 echo "$out" | grep -q 'rc=1 only' && openable 17 && ok "too little space refuses before touching anything" || bad "space: $out"
 
 # A major that is not installed: refused before anything is touched (start never installs).
 setup
 mv "$T/bin/18/pg_upgrade" "$T/bin/18/pg_upgrade.off"
-out=$( (SCRIPT_DIR="$T/stubscripts"; PG_PHASE=start; . "$APP/postgres-common.sh"; . "$APP/postgres-upgrade.sh"
-	pg_bin_of() { echo "$T/bin/$1"; }; OPT_APP_ROOT="$R"; OPT_OS_USER=$(id -un); PG_VERSION_ARG=18; pg_init
+out=$( (SCRIPT_DIR="$T/stubscripts"; PG_PHASE=start; . "$APP/postgres-common.sh"; . "$APP/postgres-position.sh"; . "$APP/postgres-upgrade.sh"
+	pg_bin_of() { echo "$T/bin/$1"; }; OPT_APP_ROOT="$R"; OPT_OS_USER=$(id -un); PG_VERSION_ARG=18; pg_init; pg_init_major
 	upgrade_cluster 17 18; echo "rc=$? $UPGRADE_FAILED") 2>&1)
 mv "$T/bin/18/pg_upgrade.off" "$T/bin/18/pg_upgrade"
 echo "$out" | grep -q 'rc=1 PostgreSQL 17 or 18 is not installed' && openable 17 && ok "a missing major refuses before touching anything" || bad "missing major: $out"

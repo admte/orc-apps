@@ -23,7 +23,7 @@ import psycopg2
 D = os.environ.get('PGT_DIR', '/srv/pgt')
 host, tag, start = sys.argv[1], sys.argv[2], int(sys.argv[3])
 slp = float(sys.argv[4]) if len(sys.argv) > 4 else 0.0
-user = os.environ.get('PGT_USER', 'app')
+user = os.environ.get('PGT_USER', 'admin')
 db = os.environ.get('PGT_DB', 'app')
 ack = open(f'{D}/acks.{tag}', 'a', buffering=1)
 ev = open(f'{D}/ev.{tag}', 'a', buffering=1)

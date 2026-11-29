@@ -246,7 +246,7 @@ def wait_down(tag, timeout):
 
 
 def checksum(host=None):
-    code, out = csh(f'PGPASSWORD="$(cat {D}/pw)" psql -X -q "host={host or HOST} user=app dbname=app '
+    code, out = csh(f'PGPASSWORD="$(cat {D}/pw)" psql -X -q "host={host or HOST} user=admin dbname=app '
                     f'sslmode=require connect_timeout=5" -f {D}/shop-checksum.sql', timeout=45)
     return out.strip() if code == 0 else f'ERROR {out.strip()[:200]}'
 
@@ -254,7 +254,7 @@ def checksum(host=None):
 def load(scale):
     code, out = csh(f'systemd-run --unit {unit("load")} --setenv=PGPASSWORD="$(cat {D}/pw)" '
                     f'--property=StandardOutput=file:{D}/load.log --property=StandardError=file:{D}/load.log '
-                    f'psql -X "host={HOST} user=app dbname=app sslmode=require" -v scale={scale} '
+                    f'psql -X "host={HOST} user=admin dbname=app sslmode=require" -v scale={scale} '
                     f'-f {D}/gen-shop.sql')
     assert code == 0, out
     wait(lambda: csh(f'systemctl is-active {unit("load")} >/dev/null || echo done')[1].strip() == 'done',
@@ -426,9 +426,9 @@ def s15():
     time.sleep(10)
     wstop(tag)
     code_old, out_old = csh(f'PGPASSWORD="$(cat {D}/pw)" psql -X -c "select 1" '
-                            f'"host={HOST} user=app dbname=app sslmode=require connect_timeout=5"')
+                            f'"host={HOST} user=admin dbname=app sslmode=require connect_timeout=5"')
     code_new, out_new = csh(f'PGPASSWORD="$(cat {D}/pw.alt)" psql -X -tAc "select 1" '
-                            f'"host={HOST} user=app dbname=app sslmode=require connect_timeout=5"')
+                            f'"host={HOST} user=admin dbname=app sslmode=require connect_timeout=5"')
     v = verify(tag)
     ok = code_old != 0 and 'password authentication failed' in out_old and code_new == 0
     csh(f'mv {D}/pw {D}/pw.prev && mv {D}/pw.alt {D}/pw')
@@ -445,10 +445,10 @@ def s15():
 def s17():
     """TLS required: plain TCP refused; network superuser and replication role refused."""
     res = {}
-    for name, conn in [('plain_tcp', f'host={HOST} user=app dbname=app sslmode=disable'),
+    for name, conn in [('plain_tcp', f'host={HOST} user=admin dbname=app sslmode=disable'),
                        ('superuser_tls', f'host={HOST} user=postgres dbname=postgres sslmode=require'),
                        ('superuser_plain', f'host={HOST} user=postgres dbname=postgres sslmode=disable'),
-                       ('app_tls', f'host={HOST} user=app dbname=app sslmode=require')]:
+                       ('app_tls', f'host={HOST} user=admin dbname=app sslmode=require')]:
         code, out = csh(f'PGPASSWORD="$(cat {D}/pw)" psql -X -tAc "select current_user, ssl from '
                         f'pg_stat_ssl where pid=pg_backend_pid()" "{conn} connect_timeout=5"')
         res[name] = {'ok': code == 0, 'out': out.strip()[-200:]}
@@ -467,7 +467,7 @@ def s18():
     time.sleep(5)
     hog = (f"import psycopg2,time\npw=open('{D}/pw').read().strip()\ncs=[]\n"
            f"while len(cs)<400:\n"
-           f"  try: cs.append(psycopg2.connect(host='{HOST}',user='app',dbname='app',password=pw,"
+           f"  try: cs.append(psycopg2.connect(host='{HOST}',user='admin',dbname='app',password=pw,"
            f"sslmode='require',connect_timeout=5))\n"
            f"  except Exception as e: print(len(cs),'FULL',str(e).strip()[:200],flush=True); break\n"
            f"time.sleep(60)\n")
@@ -476,14 +476,14 @@ def s18():
     wait(lambda: 'FULL' in csh(f'cat {D}/hog.log')[1], 120, 3, 'connections exhausted')
     hog_out = csh(f'cat {D}/hog.log')[1].strip()
     code, newconn = csh(f'PGPASSWORD="$(cat {D}/pw)" psql -X -tAc "select 1" '
-                        f'"host={HOST} user=app dbname=app sslmode=require connect_timeout=5"')
+                        f'"host={HOST} user=admin dbname=app sslmode=require connect_timeout=5"')
     alive_during = acks_count(tag)
     time.sleep(5)
     alive_during = acks_count(tag) - alive_during
     csh(f'systemctl stop {unit("hog")}; systemctl reset-failed {unit("hog")} 2>/dev/null; true')
     time.sleep(3)
     code2, after = csh(f'PGPASSWORD="$(cat {D}/pw)" psql -X -tAc "select 1" '
-                       f'"host={HOST} user=app dbname=app sslmode=require connect_timeout=5"')
+                       f'"host={HOST} user=admin dbname=app sslmode=require connect_timeout=5"')
     wstop(tag)
     v = verify(tag)
     ok = code != 0 and code2 == 0 and v['lost_acked'] == 0
@@ -740,7 +740,7 @@ def lag_load(rows=1_000_000, pad=2000):
            f"FROM generate_series(1,{rows}) g")
     code, out = csh(f'systemd-run --unit {unit("lag")} --setenv=PGPASSWORD="$(cat {D}/pw)" '
                     f'--property=StandardOutput=file:{D}/lag.log --property=StandardError=file:{D}/lag.log '
-                    f'psql -X "host={HOST} user=app dbname=app sslmode=require" -c "{sql}"')
+                    f'psql -X "host={HOST} user=admin dbname=app sslmode=require" -c "{sql}"')
     assert code == 0, out
 
 
