@@ -1,8 +1,8 @@
-artifactType: application/vnd.orc8r.app.v1
+artifactType: application/vnd.orc8r.app.v2
 annotations:
   org.opencontainers.image.title: postgres
-  # org.opencontainers.image.version: 1.0.0    # optional; omitted -> tag "default"
   org.opencontainers.image.description: PostgreSQL database for your apps.
+  org.opencontainers.image.source: https://www.postgresql.org
 config:
   params:
     type: object
@@ -82,6 +82,7 @@ config:
             purpose: server_tls
       server_key:
         type: string
+        sensitive: true
         title: Server key
         description: PEM private key for the server certificate
         contentMediaType: application/x-pem-file
@@ -102,6 +103,7 @@ config:
             purpose: client_mtls
       client_key:
         type: string
+        sensitive: true
         title: Replication client key
         description: PEM private key for the replication client certificate
         contentMediaType: application/x-pem-file
@@ -120,20 +122,26 @@ config:
       # should reach: not while node 1 decides or copies, not while an empty node runs
       # its stand-in, not while a replica is parked (see start-postgres.sh).
       probe:
-        command: sh probe-postgres.sh
-  # Packages only, from the PGDG repository. Nothing here is node identity or data, so
-  # the result is safe to snapshot into a reusable machine image: initdb, roles, and a
-  # replica's seed all belong to start.
-  # Commands are named rather than left to the start-<app> naming convention, so the
-  # package runs the same whatever repository name it is published under.
+        command: ["./probe-postgres.sh"]
+  # Packages only, from the PGDG repository, for the major asked for. Nothing here is
+  # machine identity or data, so the result is safe to snapshot into a reusable machine
+  # image: initdb, roles, and a replica's seed all belong to start.
   install:
-    command: sh install-postgres.sh
+    command: ["./install-postgres.sh", "--version=${version}"]
     timeout: 15m
-  # Managed service, resolved from start-postgres.sh. The script stages the TLS material,
+  # Managed service. start-postgres.sh stages the TLS material,
   # initializes or rebuilds the cluster for this node, and execs the postmaster under the
   # postgres account, so PostgreSQL is the service's main process.
+  # Sensitive and PEM params arrive as paths of files holding them, never as values. A
+  # major upgrade (see postgres-upgrade.sh) runs here too, with writes down while it does.
   start:
-    command: sh start-postgres.sh
+    command: ["./start-postgres.sh", "--version=${version}", "--slot=${slot}",
+              "--pool=${pool}", "--writer=${writer}", "--peers=${peers}",
+              "--db-name=${db_name}", "--db-user=${db_user}",
+              "--db-password-file=${db_password_file}",
+              "--max-connections=${max_connections}", "--ca-file=${ca_file}",
+              "--server-cert-file=${server_cert_file}", "--server-key-file=${server_key_file}",
+              "--client-cert-file=${client_cert_file}", "--client-key-file=${client_key_file}"]
     service: postgres
     restart: on-failure
   # SIGINT is PostgreSQL's fast shutdown: sessions are disconnected, a checkpoint is
@@ -157,8 +165,12 @@ config:
       - /var/lib/orc-postgres/replica
       - "!standby/**"
       - "!**/postmaster.pid"
+      # The two halves of a major upgrade in progress, which the hook refuses to capture
+      # anyway.
+      - "!pgdata.next/**"
+      - "!pgdata.prev/**"
     hook_pre:
-      command: sh hook-pre-postgres.sh
+      command: ["./hook-pre-postgres.sh", "--slot=${slot}"]
       timeout: 5m
   # Packages and the node-local state; every cluster lives on the App-data volume.
   footprint_gb: 2
@@ -168,6 +180,7 @@ files:
   - start-postgres.sh
   - hook-pre-postgres.sh
   - postgres-position.sh
+  - postgres-upgrade.sh
   - watch-postgres.sh
   - postgres-log.awk
   - probe-postgres.sh

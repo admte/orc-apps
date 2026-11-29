@@ -2,7 +2,13 @@
 set -u
 
 # Runs next to the server for as long as it runs, started by the start phase just before
-# it execs the postmaster (whose pid is $1), and writes to the same log.
+# it execs the postmaster (whose pid is --pid), and writes to the same log. The start phase
+# passes it the flags it needs; it reads nothing from the environment.
+#
+# After a major upgrade it first analyzes the upgraded cluster (vacuumdb --all
+# --analyze-in-stages: the planner starts with no statistics) and removes the packages of
+# a major this app installed once no cluster on the machine uses it. A writer still on an
+# older major because its upgrade failed repeats why, as a warning, every ten minutes.
 #
 # On node 1 it reports replication lag per replica: every minute while any replica is more
 # than LAG_WARN_SECONDS behind or disconnected, otherwise every ten minutes. On a replica
@@ -18,8 +24,11 @@ PG_PHASE=watch
 # shellcheck source=postgres-position.sh
 . "$SCRIPT_DIR/postgres-position.sh"
 
-server=$1
-LAG_WARN_SECONDS=${LAG_WARN_SECONDS:-1}
+PG_FLAGS="pid version slot pool writer $PG_LOCAL_FLAGS"
+pg_parse_args "$@"
+pg_init
+server=$WATCH_PID
+LAG_WARN_SECONDS=1
 QUIET_EVERY=600
 LOUD_EVERY=60
 
@@ -80,8 +89,60 @@ human_bytes() {
 	fi
 }
 
+# The statistics an upgraded cluster lacks, gathered in stages so the planner has rough
+# ones within seconds and full ones after. Run on the writer once it takes connections.
+analyze_after_upgrade() {
+	marker="$PRIMARY_PGDATA/orc-analyze-pending"
+	pg_is_writer && [ -e "$marker" ] || return 0
+	tries=0
+	until pg_as_postgres "$PG_BIN/pg_isready" -q -h "$PG_SOCKET_DIR" -p "$PG_PORT"; do
+		tries=$((tries + 1))
+		[ "$tries" -lt 120 ] || return 0
+		nap 5 || return 0
+	done
+	echo "postgres upgrade: analyzing every database (vacuumdb --analyze-in-stages)"
+	started=$(date +%s)
+	if pg_as_postgres "$PG_BIN/vacuumdb" --all --analyze-in-stages -h "$PG_SOCKET_DIR" -p "$PG_PORT" \
+		>"$STATE_DIR/analyze.log" 2>&1; then
+		rm -f "$marker"
+		echo "postgres upgrade: analyzed in $(($(date +%s) - started)) s"
+	else
+		echo "postgres upgrade: analyzing failed, it runs again on the next start: $(tail -n 2 "$STATE_DIR/analyze.log" | tr '\n' ' ')" >&2
+	fi
+}
+
+# Removes the packages of a major this app installed once no cluster on this machine is
+# of that major: what the start phase needed to read old data, or what an upgrade left.
+remove_unused_majors() {
+	[ "$(id -u)" -eq 0 ] && [ -d "$MAJORS_DIR" ] || return 0
+	used=$(find "$APP_ROOT" -maxdepth 5 -name PG_VERSION -exec cat {} + 2>/dev/null | sort -u)
+	for f in "$MAJORS_DIR"/*; do
+		[ -e "$f" ] || continue
+		m=$(basename "$f")
+		[ "$m" != "$PG_MAJOR" ] || continue
+		if printf '%s\n' "$used" | grep -qx "$m"; then
+			continue
+		fi
+		pkgs=$(dpkg-query -W -f '${Package} ${Status}\n' "postgresql-$m" "postgresql-client-$m" "postgresql-$m-*" 2>/dev/null |
+			awk '$NF == "installed" { print $1 }')
+		if [ -n "$pkgs" ]; then
+			# shellcheck disable=SC2086 # one package name per line
+			if DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get remove -y -qq \
+				-o DPkg::Lock::Timeout=120 $pkgs >"$STATE_DIR/remove-$m.log" 2>&1; then
+				echo "postgres upgrade: removed PostgreSQL $m, which no cluster here uses any more"
+			else
+				echo "postgres upgrade: could not remove PostgreSQL $m: $(tail -n 2 "$STATE_DIR/remove-$m.log" | tr '\n' ' ')" >&2
+				continue
+			fi
+		fi
+		rm -f "$f"
+	done
+}
+
 # Give the server a moment to open before the first look.
-nap ${WATCH_FIRST_LOOK:-30} || exit 0
+nap 30 || exit 0
+analyze_after_upgrade
+remove_unused_majors
 last=0
 while alive; do
 	now=$(date +%s)
@@ -89,6 +150,10 @@ while alive; do
 	parked=no
 	line=""
 	if pg_is_writer; then
+		if [ -s "$STATE_DIR/upgrade-failed" ] && [ $((now - ${upgrade_said:-0})) -ge "$QUIET_EVERY" ]; then
+			echo "postgres upgrade: NOT UPGRADED: $(cat "$STATE_DIR/upgrade-failed"); restart the app to try again" >&2
+			upgrade_said=$now
+		fi
 		rows=$(writer_report || true)
 		if [ -n "$rows" ]; then
 			while read -r name state flush replay bytes walst; do

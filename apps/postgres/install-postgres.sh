@@ -1,9 +1,12 @@
 #!/bin/sh
 set -eu
 
-# Install phase: the PostgreSQL server and client packages for the selected major
-# version (APP_VERSION, default 17) from the PGDG apt repository, and
-# nothing else. No cluster is created here and no secret is written, so the result is
+# Install phase: the PostgreSQL server and client packages for one major version
+# (--version; without it, the major of a cluster already on this machine, else the
+# default) from the PGDG apt repository, and nothing else. The start phase also runs it to
+# install an older major it needs to read existing data, and before a major upgrade with
+# --extensions-like=<old major>, which also installs the new major's build of every
+# postgresql-<old>-<extension> package present. No cluster is created here and no secret is written, so the result is
 # identical on every node and safe to snapshot into a reusable machine image. initdb,
 # the application role, and a replica's seed all belong to the start phase, which runs
 # on the node that will actually hold the data.
@@ -12,9 +15,26 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PG_PHASE=install
 # shellcheck source=postgres-common.sh
 . "$SCRIPT_DIR/postgres-common.sh"
+PG_FLAGS="version extensions-like $PG_LOCAL_FLAGS"
+pg_parse_args "$@"
+pg_init
 
-# Already installed: nothing to do. Keeps pool-image bakes idempotent.
-if [ -x "$PG_BIN/postgres" ]; then
+# The extension packages of the old major, by the name of the new major's build.
+extension_packages() {
+	[ -n "$EXTENSIONS_LIKE" ] || return 0
+	dpkg-query -W -f '${Package} ${Status}\n' "postgresql-$EXTENSIONS_LIKE-*" 2>/dev/null |
+		awk '$NF == "installed" { print $1 }' |
+		sed "s/^postgresql-$EXTENSIONS_LIKE-/postgresql-$PG_MAJOR-/"
+}
+
+record_major() {
+	mkdir -p "$MAJORS_DIR"
+	: >"$MAJORS_DIR/$PG_MAJOR"
+}
+
+# Already installed: nothing to do but the extensions. Keeps machine-image builds
+# idempotent.
+if [ -x "$PG_BIN/postgres" ] && [ -z "$(extension_packages)" ]; then
 	"$PG_BIN/postgres" --version
 	exit 0
 fi
@@ -71,8 +91,9 @@ install_from_repo() {
 	apt-get update -qq || return 1
 	# confold keeps the createcluster.conf edit above when PGDG's newer
 	# postgresql-common replaces the distro's.
+	# shellcheck disable=SC2046 # one package name per line
 	apt-get install -y -qq -o Dpkg::Options::=--force-confold \
-		"postgresql-$PG_MAJOR" "postgresql-client-$PG_MAJOR" || return 1
+		"postgresql-$PG_MAJOR" "postgresql-client-$PG_MAJOR" $(extension_packages) || return 1
 }
 
 # A release newer than PGDG's coverage falls back to the previous LTS / stable
@@ -87,6 +108,7 @@ if ! install_from_repo "$codename"; then
 fi
 
 [ -x "$PG_BIN/postgres" ] || pg_fail "postgresql-$PG_MAJOR installed but $PG_BIN/postgres is missing"
+record_major
 id "$PG_OS_USER" >/dev/null 2>&1 || pg_fail "the $PG_OS_USER account was not created by the package"
 
 # The packaged umbrella unit must never start a cluster behind this app's back.
