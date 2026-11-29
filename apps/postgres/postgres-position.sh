@@ -1,6 +1,6 @@
 #!/bin/sh
 # Where a cluster's data ends, and whether one node's data contains another's. Sourced by
-# the start phase, never executed. See "Recovery and durability" in README.md.
+# the start phase, never executed. See "Recovery and durability" in start-postgres.sh.
 #
 # A position is three words: the cluster's system identifier, a timeline, and a WAL
 # position in decimal bytes. Node 1 never decides from a guess, so every function here

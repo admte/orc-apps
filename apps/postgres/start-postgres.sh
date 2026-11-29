@@ -1,27 +1,70 @@
 #!/bin/sh
 set -eu
 
-# Start phase. Prepares this node's cluster and ends by exec'ing the postmaster under
+# Start phase. Prepares this machine's cluster and ends by exec'ing the postmaster under
 # the postgres account, so PostgreSQL is the service's own process and the stop signal
 # (SIGINT, fast shutdown) reaches it directly.
 #
-# One node or many, the rule is the same: the node holding slot 1 is the writer, keeps
-# its cluster in the durable root, and owns the application role and database. Every
-# other node is a streaming replica of it. With no SLOT set there is nothing to tell
-# apart, so the node is slot 1 and runs alone. How node 1 makes sure it holds the newest
-# data before it takes writes, and why a replica never throws away data node 1 lacks, is
-# "Recovery and durability" in README.md; this script is that contract.
+# Machines are told apart by a number (slot). Machine 1 is the writer: it keeps its cluster
+# in the durable root and owns the application role and database. Every other machine is
+# a streaming replica of it. With no slot given the machine is 1 and runs alone.
 #
 # Authentication: the postgres superuser has no password and is reachable over the Unix
 # socket alone. The application role uses SCRAM, and TLS is always on -- a server
-# certificate is generated on first start when none is supplied. Replication is
-# authenticated by certificate: a replica presents a client certificate, and the writer
-# accepts it if the configured CA issued it, so no replication secret is shared.
+# certificate is generated on first start when none is supplied, and pg_hba.conf has only
+# hostssl rules. Replication is authenticated by certificate: a replica presents a client
+# certificate, and the writer accepts any certificate the configured CA issued, so no
+# replication secret is shared (use a CA scoped to this database).
 #
-# This script never exits non-zero for a reason that would recur. An orchestrator may
-# replace a machine whose app keeps failing, and a replaced replica takes its data with
-# it; so a start that cannot go on says why in the log and holds, and a restart (after
-# the cause is fixed) tries again. While it holds or waits, nothing listens for clients.
+# Recovery and durability. Replication is asynchronous, so losing machine 1 loses at most
+# the replication lag -- provided the newest copy is never thrown away:
+#
+# 1. Machine 1 is always the writer. No replica is promoted, nothing moves the writer, and a
+#    running writer keeps running whatever else is unreachable.
+# 2. A machine 1 that cannot be sure it holds the newest data proves it before taking
+#    writes. A marker in the node-local state, keyed by the cluster's system identifier,
+#    says this machine opened this cluster before (a restart, a reboot): its data is the
+#    newest by construction and it asks nobody. Otherwise (a restored cluster, a first
+#    start) it asks every other machine in the peers list where its data ends
+#    (IDENTIFY_SYSTEM and TIMELINE_HISTORY over a certificate-authenticated replication
+#    connection; a machine holding no cluster answers "empty" through a stand-in server).
+#    Any machine that does not answer -> WAIT, asking again with a pause doubling from 5 s
+#    to 60 s. A machine holding newer data -> copy from the freshest one with pg_basebackup.
+#    No data anywhere -> initdb. Existing data is replayed and opened on a new timeline, so
+#    every replica can follow it and none can follow it by accident from past its fork.
+# 3. A replica never deletes data machine 1 lacks. It keeps its cluster across restarts and
+#    streams when machine 1 contains its data; re-seeds when its data is provably a subset
+#    (machine 1 no longer holds the WAL it needs); and PARKS -- read-only, disconnected,
+#    probe unready, data kept -- when it holds anything machine 1 does not.
+#
+# A position is (system identifier, timeline, WAL position); data A contains data B when
+# they share the identifier and B's position lies on A's history (postgres-position.sh).
+# Across a major upgrade the identifier changes; data of a newer major contains data of an
+# older one, because the only way to it is pg_upgrade of that older data (see below).
+#
+# Major versions. The version is the PostgreSQL major. Machine 1 holding data of an older
+# major upgrades it in place with pg_upgrade --link (postgres-upgrade.sh has the steps and
+# what an interruption does); a replica keeps serving its old copy read-only until machine
+# 1 answers on the new major, then copies afresh. Data or a writer of a NEWER major than
+# the one asked for is refused with a HOLD: a downgrade needs a dump and a restore.
+#
+# Never failing a start: this script never exits non-zero for a reason that would come back
+# on the next try, since a supervisor may replace a machine whose app keeps failing and a
+# replaced replica takes its data with it. A start that cannot go on logs "HOLD:" with the
+# reason every ten minutes and keeps the server down until the app is restarted. While it
+# holds, waits or copies, nothing listens for clients.
+#
+# Operator escape hatches, one-shot files on the machine itself:
+#   touch /var/lib/orc-postgres/force-start     machine 1 stops waiting for the machines that
+#       do not answer and goes on with the freshest data among those that did, its own
+#       included; writes only the silent machines hold are given up. With no data among
+#       them it creates a NEW, EMPTY database, and says so first.
+#   touch /var/lib/orc-postgres/release-parked  a parked replica moves its cluster aside to
+#       replica/standby/parked-<time> (kept) and re-seeds from machine 1.
+#
+# Every decision is a log line prefixed "postgres start:", naming each machine and its
+# position. Progress goes to stdout (information); HOLD, WAIT, FORCED, PARKED and failed
+# copies go to stderr (warning). The server's own log is routed by postgres-log.awk.
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PG_PHASE=start
@@ -998,7 +1041,7 @@ exec_postgres() {
 	(sh "$SCRIPT_DIR/watch-postgres.sh" "$$" </dev/null &)
 	# The server writes its whole log to stderr. It goes through a FIFO to
 	# postgres-log.awk, which passes trouble on to stderr (a warning in the node log) and
-	# everything else to stdout (information); see "What an operator sees" in README.md. The postmaster
+	# everything else to stdout (information); see postgres-log.awk. The postmaster
 	# stays this process. fd 3 holds the FIFO open read-write while the two ends are
 	# opened, so neither open waits for the other, and is closed before the exec: from
 	# then on the filter is the only reader, so if it ever died a log write would fail
