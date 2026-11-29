@@ -6,8 +6,9 @@
 # When the stored cluster is an older major N than the one asked for (M), machine 1 runs,
 # with writes down throughout and each step logged:
 #
-#  1. Binaries: postgresql-N (to read the old cluster) and postgresql-M, plus the M build of
-#     every postgresql-N-<extension> package installed, from the PGDG repository.
+#  1. Binaries: postgresql-N (to read the old cluster) and postgresql-M must both be
+#     installed. The install phase put them there, with the M build of every
+#     postgresql-N-<extension> package; the start phase never runs apt.
 #  2. Space: at least UPGRADE_MIN_FREE_MB free beside the cluster. --link shares the data
 #     files between the two clusters, so the new one needs room only for its catalogs.
 #  3. The old cluster is started privately on N, which finishes any crash recovery, its
@@ -50,14 +51,13 @@ UPGRADE_MIN_FREE_MB=512
 # nothing can connect to them.
 UPGRADE_PORT=50432
 
-# Points PG_BIN at major N, installing it first when this machine lacks it (a replacement
-# machine restoring older data, a replica keeping its old copy during an upgrade).
+# Points PG_BIN at major N. The start phase never installs anything: the install phase
+# adds the major of a cluster already on the machine, so a missing one means the data
+# arrived after install (copied from a peer of another major).
 pg_use_major() {
 	pg_bin_for "$1"
-	[ -x "$PG_BIN/postgres" ] && return 0
-	pg_note "installing PostgreSQL $1, which this machine's data needs"
-	sh "$SCRIPT_DIR/install-postgres.sh" "--version=$1" ${OPT_APP_ROOT:+"--app-root=$OPT_APP_ROOT"} \
-		${OPT_OS_USER:+"--os-user=$OPT_OS_USER"} || pg_fail "PostgreSQL $1 could not be installed"
+	[ -x "$PG_BIN/postgres" ] ||
+		pg_fail "PostgreSQL $1, which this machine's data needs, is not installed; install the app again, which adds it"
 }
 
 upgrade_sync() {
@@ -134,14 +134,13 @@ upgrade_cluster() {
 	began=$(date +%s)
 	pg_warn "upgrade: the data is PostgreSQL $from and this app is set to $to: upgrading in place with pg_upgrade --link; writes are down until it finishes"
 
-	pg_note "upgrade: step 1/6: installing PostgreSQL $to with the extension packages PostgreSQL $from has"
-	if ! sh "$SCRIPT_DIR/install-postgres.sh" "--version=$to" "--extensions-like=$from" \
-		${OPT_APP_ROOT:+"--app-root=$OPT_APP_ROOT"} ${OPT_OS_USER:+"--os-user=$OPT_OS_USER"}; then
-		UPGRADE_FAILED="PostgreSQL $to (or an extension package it needs) could not be installed"
-		return 1
-	fi
 	old_bin=$(pg_bin_of "$from")
 	new_bin=$(pg_bin_of "$to")
+	pg_note "upgrade: step 1/6: PostgreSQL $from and $to are installed"
+	if [ ! -x "$old_bin/postgres" ] || [ ! -x "$new_bin/pg_upgrade" ]; then
+		UPGRADE_FAILED="PostgreSQL $from or $to is not installed; install the app again, which installs both"
+		return 1
+	fi
 
 	free_mb=$(df -Pk "$PRIMARY_ROOT" 2>/dev/null | awk 'NR == 2 { print int($4 / 1024) }')
 	case "$free_mb" in '' | *[!0-9]*) free_mb=0 ;; esac

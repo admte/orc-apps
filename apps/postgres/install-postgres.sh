@@ -3,41 +3,51 @@ set -eu
 
 # Install phase: the PostgreSQL server and client packages for one major version
 # (--version; without it, the major of a cluster already on this machine, else the
-# default) from the PGDG apt repository, and nothing else. The start phase also runs it to
-# install an older major it needs to read existing data, and before a major upgrade with
-# --extensions-like=<old major>, which also installs the new major's build of every
-# postgresql-<old>-<extension> package present. No cluster is created here and no secret is written, so the result is
-# identical on every node and safe to snapshot into a reusable machine image. initdb,
-# the application role, and a replica's seed all belong to the start phase, which runs
-# on the node that will actually hold the data.
+# manifest's default_version) from the PGDG apt repository, at the newest minor it offers
+# for this OS release. Installing again is how a minor moves: the start phase never runs
+# apt, so a restart never changes the minor.
+#
+# When this machine already holds a cluster of an older major (a version change, or data
+# restored onto a new machine), that major is installed too, with the new major's build of
+# each of its extension packages: the start phase upgrades the cluster with pg_upgrade,
+# which needs both.
+#
+# A major the repository does not offer for this OS release is an error, never a quiet
+# switch to another major or another release's packages.
+#
+# No cluster is created here and no secret is written, so the result is identical on
+# every machine and safe to snapshot into a reusable machine image. initdb, the
+# application role, and a replica's seed all belong to the start phase.
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PG_PHASE=install
 # shellcheck source=postgres-common.sh
 . "$SCRIPT_DIR/postgres-common.sh"
-PG_FLAGS="version extensions-like $PG_LOCAL_FLAGS"
+PG_FLAGS="version $PG_LOCAL_FLAGS"
 pg_parse_args "$@"
 pg_init
 
-# The extension packages of the old major, by the name of the new major's build.
+# The older major of a cluster already here, or nothing.
+OLD_MAJOR=""
+for d in "$PRIMARY_PGDATA" "$REPLICA_PGDATA"; do
+	m=$(cluster_major "$d")
+	if [ -n "$m" ] && [ "$m" -lt "$PG_MAJOR" ]; then
+		[ -n "$OLD_MAJOR" ] && [ "$OLD_MAJOR" -ge "$m" ] || OLD_MAJOR=$m
+	fi
+done
+
+# The old major's extension packages, by the name of the new major's build.
 extension_packages() {
-	[ -n "$EXTENSIONS_LIKE" ] || return 0
-	dpkg-query -W -f '${Package} ${Status}\n' "postgresql-$EXTENSIONS_LIKE-*" 2>/dev/null |
+	[ -n "$OLD_MAJOR" ] || return 0
+	dpkg-query -W -f '${Package} ${Status}\n' "postgresql-$OLD_MAJOR-*" 2>/dev/null |
 		awk '$NF == "installed" { print $1 }' |
-		sed "s/^postgresql-$EXTENSIONS_LIKE-/postgresql-$PG_MAJOR-/"
+		sed "s/^postgresql-$OLD_MAJOR-/postgresql-$PG_MAJOR-/"
 }
 
 record_major() {
 	mkdir -p "$MAJORS_DIR"
-	: >"$MAJORS_DIR/$PG_MAJOR"
+	: >"$MAJORS_DIR/$1"
 }
-
-# Already installed: nothing to do but the extensions. Keeps machine-image builds
-# idempotent.
-if [ -x "$PG_BIN/postgres" ] && [ -z "$(extension_packages)" ]; then
-	"$PG_BIN/postgres" --version
-	exit 0
-fi
 
 [ "$(id -u)" -eq 0 ] || pg_fail "must run as root"
 command -v apt-get >/dev/null 2>&1 || pg_fail "unsupported distribution: apt-get not found"
@@ -56,14 +66,22 @@ if [ -r /etc/os-release ]; then
 	[ -n "${ID:-}" ] && distro=$ID
 	codename=${VERSION_CODENAME:-}
 fi
+VERSION_ID=${VERSION_ID:-?}
 [ -n "$codename" ] || pg_fail "could not determine the release codename from /etc/os-release"
 arch=$(dpkg --print-architecture)
+release="$distro $VERSION_ID ($codename, $arch)"
+# One error for every way the major cannot be had here, naming what to do about it.
+unavailable() {
+	pg_fail "PostgreSQL $1 cannot be installed on $release: $2. Choose another PostgreSQL major version"
+}
 
 # openssl is used by the start phase to generate a server certificate when the
 # deployment supplies none.
 pg_note "installing prerequisites (ca-certificates, curl, openssl, postgresql-common)"
-apt-get update -qq
-apt-get install -y -qq ca-certificates curl openssl postgresql-common
+mkdir -p "$STATE_DIR"
+apt-get update -qq || true
+apt-get install -y -qq ca-certificates curl openssl postgresql-common ||
+	unavailable "$PG_MAJOR" "the prerequisites could not be installed from the distribution's own repositories"
 
 # The distro's postgresql-common creates and enables a "main" cluster the moment the
 # server package lands. This app owns its clusters, so that is switched off before the
@@ -78,37 +96,39 @@ fi
 
 pg_note "installing the PGDG signing key"
 mkdir -p /etc/apt/keyrings
-curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /etc/apt/keyrings/pgdg.asc
+curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /etc/apt/keyrings/pgdg.asc ||
+	unavailable "$PG_MAJOR" "the PostgreSQL repository's signing key could not be fetched from www.postgresql.org"
 chmod a+r /etc/apt/keyrings/pgdg.asc
 
-# Writes the PGDG repo for one codename and tries to install from it. A failure returns
-# non-zero so the caller can retry with another codename rather than aborting.
-install_from_repo() {
-	repo_codename=$1
-	pg_note "configuring the PGDG apt repo for $distro/$repo_codename ($arch)"
-	printf 'deb [arch=%s signed-by=/etc/apt/keyrings/pgdg.asc] https://apt.postgresql.org/pub/repos/apt %s-pgdg main\n' \
-		"$arch" "$repo_codename" >/etc/apt/sources.list.d/pgdg.list
-	apt-get update -qq || return 1
-	# confold keeps the createcluster.conf edit above when PGDG's newer
-	# postgresql-common replaces the distro's.
-	# shellcheck disable=SC2046 # one package name per line
-	apt-get install -y -qq -o Dpkg::Options::=--force-confold \
-		"postgresql-$PG_MAJOR" "postgresql-client-$PG_MAJOR" $(extension_packages) || return 1
-}
-
-# A release newer than PGDG's coverage falls back to the previous LTS / stable
-# codename, whose packages are compatible.
-if ! install_from_repo "$codename"; then
-	case "$distro" in
-	ubuntu) fallback=noble ;;
-	*) fallback=bookworm ;;
-	esac
-	pg_note "PGDG repo for '$codename' unavailable; falling back to '$fallback'"
-	install_from_repo "$fallback" || pg_fail "postgresql-$PG_MAJOR installation failed for both '$codename' and '$fallback'"
+pg_note "configuring the PGDG apt repo for $distro/$codename ($arch)"
+printf 'deb [arch=%s signed-by=/etc/apt/keyrings/pgdg.asc] https://apt.postgresql.org/pub/repos/apt %s-pgdg main\n' \
+	"$arch" "$codename" >/etc/apt/sources.list.d/pgdg.list
+apt-get update -qq >"$STATE_DIR/apt-update.log" 2>&1 || true
+if grep -q -E '^(E|Err|W):.*apt\.postgresql\.org' "$STATE_DIR/apt-update.log"; then
+	unavailable "$PG_MAJOR" "apt.postgresql.org could not be reached, or has no repository for this release ($(grep -E '^(E|Err|W):.*apt\.postgresql\.org' "$STATE_DIR/apt-update.log" | head -n 2 | tr '\n' ' '))"
 fi
+for m in $OLD_MAJOR $PG_MAJOR; do
+	candidate=$(LC_ALL=C apt-cache policy "postgresql-$m" 2>/dev/null | sed -n 's/^[[:space:]]*Candidate:[[:space:]]*//p')
+	if [ -z "$candidate" ] || [ "$candidate" = "(none)" ]; then
+		unavailable "$m" "the PostgreSQL repository has no postgresql-$m package for this release"
+	fi
+done
 
-[ -x "$PG_BIN/postgres" ] || pg_fail "postgresql-$PG_MAJOR installed but $PG_BIN/postgres is missing"
-record_major
+packages=""
+for m in $OLD_MAJOR $PG_MAJOR; do
+	packages="$packages postgresql-$m postgresql-client-$m"
+done
+pg_note "installing$packages $(extension_packages | tr '\n' ' ')at the newest minor offered"
+# confold keeps the createcluster.conf edit above when PGDG's newer postgresql-common
+# replaces the distro's. An installed package moves to the newest minor offered.
+# shellcheck disable=SC2046,SC2086 # one package name per word
+apt-get install -y -qq -o Dpkg::Options::=--force-confold $packages $(extension_packages) ||
+	pg_fail "installing$packages failed"
+
+for m in $OLD_MAJOR $PG_MAJOR; do
+	[ -x "$(pg_bin_of "$m")/postgres" ] || pg_fail "postgresql-$m installed but $(pg_bin_of "$m")/postgres is missing"
+	record_major "$m"
+done
 id "$PG_OS_USER" >/dev/null 2>&1 || pg_fail "the $PG_OS_USER account was not created by the package"
 
 # The packaged umbrella unit must never start a cluster behind this app's back.

@@ -35,15 +35,27 @@ SERVER_KEY_FILE=
 CLIENT_CERT_FILE=
 CLIENT_KEY_FILE=
 WATCH_PID=
-EXTENSIONS_LIKE=
 OPT_APP_ROOT=
 OPT_PORT=
 OPT_SOCKET_DIR=
 OPT_OS_USER=
 
 # The major installed and run when no version is given and no cluster on this machine
-# names one. Kept equal to default_version in artifact.yaml.
-PG_DEFAULT_MAJOR=18
+# names one: the manifest's default_version, read from the package's own config
+# (app.config.v2.json once installed, artifact.yaml beside the scripts in a checkout), so
+# the default is written in one place only.
+pg_default_major() {
+	d=""
+	if [ -r "$SCRIPT_DIR/app.config.v2.json" ]; then
+		d=$(tr ',{}' '\n\n\n' <"$SCRIPT_DIR/app.config.v2.json" |
+			sed -n 's/^[[:space:]]*"default_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+	fi
+	if [ -z "$d" ] && [ -r "$SCRIPT_DIR/artifact.yaml" ]; then
+		d=$(sed -n 's/^[[:space:]]*default_version:[[:space:]]*"\{0,1\}\([0-9.]*\)"\{0,1\}[[:space:]]*$/\1/p' \
+			"$SCRIPT_DIR/artifact.yaml" | head -n 1)
+	fi
+	pg_major_of "$d" || pg_usage_error "no --version given, and no default_version found in $SCRIPT_DIR/app.config.v2.json or artifact.yaml; give --version=<major>"
+}
 
 pg_usage_error() {
 	echo "postgres $PG_PHASE: $*" >&2
@@ -85,7 +97,6 @@ pg_parse_args() {
 		client-cert-file) CLIENT_CERT_FILE=$value ;;
 		client-key-file) CLIENT_KEY_FILE=$value ;;
 		pid) WATCH_PID=$value ;;
-		extensions-like) EXTENSIONS_LIKE=$value ;;
 		app-root) OPT_APP_ROOT=$value ;;
 		port) OPT_PORT=$value ;;
 		socket-dir) OPT_SOCKET_DIR=$value ;;
@@ -170,7 +181,7 @@ pg_init() {
 	else
 		PG_MAJOR=$(cluster_major "$PRIMARY_PGDATA")
 		[ -n "$PG_MAJOR" ] || PG_MAJOR=$(cluster_major "$REPLICA_PGDATA")
-		[ -n "$PG_MAJOR" ] || PG_MAJOR=$PG_DEFAULT_MAJOR
+		[ -n "$PG_MAJOR" ] || PG_MAJOR=$(pg_default_major) || exit 2
 	fi
 	pg_bin_for "$PG_MAJOR"
 

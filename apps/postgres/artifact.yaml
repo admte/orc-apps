@@ -18,8 +18,9 @@ config:
       sort: numeric
       limit: 5
   # The newest major whose first fix release (x.1) has shipped. Discovery cannot read that
-  # from the source, so it is set here and moves by hand. Kept equal to PG_DEFAULT_MAJOR in
-  # postgres-common.sh, which is what an install with no version gets.
+  # from the source, so it is set here and moves by hand. This is the only place it is
+  # written: the scripts read it from the installed config (postgres-common.sh,
+  # pg_default_major) when they are given no version.
   default_version: "18"
   params:
     type: object
