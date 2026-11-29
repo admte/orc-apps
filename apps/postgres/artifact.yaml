@@ -118,7 +118,7 @@ config:
       serve: primary
       # Ready only while the server takes connections and this node is one clients
       # should reach: not while node 1 decides or copies, not while an empty node runs
-      # its stand-in, not while a replica is parked (see README, Recovery and durability).
+      # its stand-in, not while a replica is parked (see start-postgres.sh).
       probe:
         command: sh probe-postgres.sh
   # Packages only, from the PGDG repository. Nothing here is node identity or data, so
