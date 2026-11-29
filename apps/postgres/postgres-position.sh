@@ -27,15 +27,16 @@ lsn_hex() {
 }
 
 # Asks a peer where its data ends, over a replication connection. Sets ASK_KIND to one of
-#   data     ASK_SYSID ASK_TLI ASK_LSN are set, and ASK_HISTORY holds the timeline history
+#   data     ASK_SYSID ASK_TLI ASK_LSN are set, ASK_MAJOR is the PostgreSQL major the peer
+#            runs (its data's major), and ASK_HISTORY holds the timeline history
 #   empty    the peer runs the stand-in: it holds no cluster
 #   unknown  the peer did not answer; ASK_REASON says how
 # and returns 0 in every case.
 pg_ask_peer() {
-	ASK_KIND=unknown ASK_SYSID="" ASK_TLI="" ASK_LSN="" ASK_HISTORY="" ASK_REASON=""
+	ASK_KIND=unknown ASK_SYSID="" ASK_TLI="" ASK_LSN="" ASK_HISTORY="" ASK_REASON="" ASK_MAJOR=""
 	conninfo="$(pg_peer_conninfo "$1") replication=true"
 	if ! out=$(pg_as_postgres "$PG_BIN/psql" -X -A -t -q -w -d "$conninfo" \
-		-c 'SHOW cluster_name' -c 'IDENTIFY_SYSTEM' 2>&1); then
+		-c 'SHOW cluster_name' -c 'IDENTIFY_SYSTEM' -c 'SHOW server_version_num' 2>&1); then
 		ASK_REASON=$(printf '%s' "$out" | tr '\n' ' ' | sed 's/^psql: //; s/  */ /g')
 		case "$ASK_REASON" in
 		*"could not translate host name"* | *"Name or service not known"* | *"Temporary failure in name resolution"*)
@@ -56,6 +57,14 @@ pg_ask_peer() {
 		return 0
 	fi
 	ident=$(printf '%s\n' "$out" | sed -n 2p)
+	num=$(printf '%s\n' "$out" | sed -n 3p)
+	case "$num" in
+	'' | *[!0-9]*)
+		ASK_REASON="an answer this app cannot read: server_version_num '$num'"
+		return 0
+		;;
+	esac
+	ASK_MAJOR=$((num / 10000))
 	ASK_SYSID=$(echo "$ident" | cut -d'|' -f1)
 	ASK_TLI=$(echo "$ident" | cut -d'|' -f2)
 	lsn=$(echo "$ident" | cut -d'|' -f3)
@@ -228,6 +237,20 @@ ensure_slot() {
 	pg_warn "could not make sure node 1 holds slot $(slot_name "$PG_SLOT"): $(printf '%s' "$out" | tr '\n' ' ')"
 	return 1
 }
+
+# Whether data A contains data B, majors included: MAJOR SYSID TLI LSN for each, A's
+# history in CONTAINS_HISTORY. Data of a newer major contains data of an older one: pg_upgrade
+# gives the upgraded cluster a new system identifier, and the only way to newer-major data
+# is upgrading the older data (a replica only ever copies the writer). Equal majors compare
+# as pg_contains does.
+pg_contains_major() {
+	if [ "$1" -ne "$5" ]; then
+		[ "$1" -gt "$5" ]
+		return
+	fi
+	pg_contains "$2" "$3" "$4" "$6" "$7" "$8"
+}
+
 # Human form of a position, for the log.
 pg_show_position() {
 	printf 'timeline %s, %s' "$2" "$(lsn_hex "$3")"
