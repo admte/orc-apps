@@ -52,10 +52,9 @@ config:
       # additionally lets an orchestrator that understands these kinds fill them in
       # automatically, which is a convenience, never a requirement.
       primary:
-        type: string
+        type: boolean
         title: This machine is the primary
         description: "true for the machine that takes the writes, false for a replica, which keeps a read-only copy of the first machine in the machine list. Required when the machine list names more than one machine; left out, a single machine is the primary"
-        enum: ["true", "false"]
         x-source:
           kind: pool.first
       peers:
