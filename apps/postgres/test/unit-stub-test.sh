@@ -25,14 +25,40 @@ PG_PHASE=test
 OPT_APP_ROOT="$T/root"
 pg_init
 
-PRIMARY=; pg_role
-check "no primary param: the primary" [ "$PG_ROLE" = primary ]
-PRIMARY=true; pg_role
+printf 'db-1.shop.internal\n' >"$T/one"
+printf 'db-1.shop.internal\ndb-2.shop.internal\n' >"$T/two"
+PRIMARY=; pg_role "$T/none"
+check "no primary flag, no peers: the primary" [ "$PG_ROLE" = primary ]
+PRIMARY=; pg_role "$T/one"
+check "no primary flag, one peers entry: the primary" [ "$PG_ROLE" = primary ]
+out=$( (PRIMARY=; pg_role "$T/two") 2>&1); rc=$?
+check "no primary flag, several peers entries: exits 1, never a second primary" [ "$rc" -eq 1 ] &&
+	echo "$out" | grep -q "several machines (peers) but this machine was not told whether it is the primary; give --primary=true or --primary=false"
+PRIMARY=true; pg_role "$T/two"
 check "primary=true: the primary" [ "$PG_ROLE" = primary ]
-PRIMARY=false; pg_role
+PRIMARY=false; pg_role "$T/two"
 check "primary=false: a replica" [ "$PG_ROLE" = replica ]
-out=$( (PRIMARY=yes; pg_role) 2>&1); rc=$?
-check "any other value exits non-zero, naming it" [ "$rc" -ne 0 ] && echo "$out" | grep -q "primary must be true or false, got 'yes'"
+out=$( (PRIMARY=yes; pg_role "$T/two") 2>&1); rc=$?
+check "any other value exits 1, naming it" [ "$rc" -eq 1 ] && echo "$out" | grep -q "primary must be true or false, got 'yes'"
+PRIMARY=
+
+# A replica's copy on a machine started as the primary.
+mkdir -p "$REPLICA_PGDATA/conf.d" "$STATE_DIR"
+echo 18 >"$REPLICA_PGDATA/PG_VERSION"; : >"$REPLICA_PGDATA/standby.signal"
+out=$( (take_replica_copy) 2>&1); rc=$?
+check "a replica's copy is never promoted by the flag alone: exit 1" [ "$rc" -eq 1 ] && [ -s "$REPLICA_PGDATA/PG_VERSION" ] && [ ! -e "$PRIMARY_PGDATA" ]
+check "  and the message names --primary=false and the promote file" sh -c 'case "$1" in *"--primary=false"*"promote-replica"*) exit 0 ;; esac; exit 1' _ "$out"
+mkdir -p "$PRIMARY_PGDATA"; echo 18 >"$PRIMARY_PGDATA/PG_VERSION"; : >"$PROMOTE_REPLICA"
+out=$( (take_replica_copy) 2>&1); rc=$?
+check "asked to promote with a primary cluster already there: exit 1, both kept" [ "$rc" -eq 1 ] && [ -s "$REPLICA_PGDATA/PG_VERSION" ] && [ -s "$PRIMARY_PGDATA/PG_VERSION" ]
+rm -rf "$PRIMARY_PGDATA"; : >"$PRIMARY_OPEN"
+PROMOTE_COPY=no; take_replica_copy >/dev/null 2>&1
+check "asked to promote: the copy becomes the primary's data, standby settings gone" [ "$PROMOTE_COPY" = yes ] && [ -s "$PRIMARY_PGDATA/PG_VERSION" ] && [ ! -e "$REPLICA_PGDATA" ] && [ ! -e "$PRIMARY_PGDATA/standby.signal" ]
+check "  one-shot, and the copy is checked against the others again" [ ! -e "$PROMOTE_REPLICA" ] && [ ! -e "$PRIMARY_OPEN" ]
+PROMOTE_COPY=no; take_replica_copy
+check "no replica copy: nothing to do" [ "$PROMOTE_COPY" = no ]
+rm -rf "$PRIMARY_PGDATA" "$STATE_DIR"
+
 printf 'db-1.shop.internal\ndb-2.shop.internal\n\ndb-3.shop.internal\n' >"$T/peers"
 check "the primary's others are the entries after the first" [ "$(pg_other_entries "$T/peers" | tr '\n' ' ')" = "db-2.shop.internal db-3.shop.internal " ]
 check "no peers list: no others" [ -z "$(pg_other_entries "$T/none")" ]
@@ -108,6 +134,10 @@ out=$(sh "$APP/start-postgres.sh" --version=19 --slot=1 2>&1); rc=$?
 check "start refuses a removed flag" [ "$rc" -eq 2 ]
 out=$(sh "$APP/hook-pre-postgres.sh" --app-root="$T/h" 2>&1); rc=$?
 check "the capture hook runs with no flags and no major" [ "$rc" -eq 0 ]
+mkdir -p "$T/h/state"; printf 'a\nb\n' >"$T/h/state/peers"; : >"$T/h/state/recovering"
+out=$(sh "$APP/hook-pre-postgres.sh" --app-root="$T/h" 2>&1); rc=$?
+check "the hook with no --primary still refuses while a primary decides" [ "$rc" -eq 1 ]
+rm -f "$T/h/state/recovering"
 out=$(sh "$APP/hook-pre-postgres.sh" --primary=false --app-root="$T/h" 2>&1); rc=$?
 check "the capture hook on a replica has nothing to do" [ "$rc" -eq 0 ]
 out=$(sh "$APP/hook-pre-postgres.sh" --primary=maybe --app-root="$T/h" 2>&1); rc=$?
