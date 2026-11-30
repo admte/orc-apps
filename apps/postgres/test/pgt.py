@@ -905,8 +905,264 @@ def downgrade(version='18', back='19', watch='600'):
                    'dataset_intact': sum0 == sum1})
 
 
+# ---------- v0.14.3-rc2 run: topology, primary rebuilt under running replicas, full disk ----------
+
+def psql_local(node_id, sql, timeout=40):
+    code, out = nexec(node_id, f'sudo -u postgres psql -X -tA -F "|" -h /var/run/postgresql -c "{sql}"',
+                      timeout=timeout)
+    return code, out.strip()
+
+
+def check(expect='3'):
+    """Topology of the pool: replicas streaming (application_name), no replication slots,
+    wal_keep_size against the data file system, the disk reserve, versions and roles."""
+    expect = int(expect)
+    n1 = slot_node(1)
+    out = {'scenario': f'topology check ({expect} node)', 'nodes': {}}
+    for n in nodes():
+        if n['state'] != 'online' or n.get('baking'):
+            continue
+        sl = n.get('pool_slot')
+        row = {'name': n['name'], 'agent': n.get('agent_version'), 'warnings': n.get('warnings')}
+        row['version'] = psql_local(n['id'], 'show server_version')[1]
+        row['in_recovery'] = psql_local(n['id'], 'select pg_is_in_recovery()')[1]
+        row['wal_keep_size'] = psql_local(n['id'], 'show wal_keep_size')[1]
+        row['max_slot_wal_keep_size'] = psql_local(n['id'], 'show max_slot_wal_keep_size')[1]
+        row['slots'] = psql_local(n['id'], 'select count(*) from pg_replication_slots')[1]
+        row['df'] = nexec(n['id'], 'df -Pk /var/lib/orc-postgres/primary | tail -1; '
+                                   'ls -la /var/lib/orc-postgres/reserve/ 2>&1 | tail -n +2; '
+                                   'systemctl show postgres -p NRestarts')[1].strip()
+        row['log'] = node_logs(n['id'], '2h', ['reserve', 'decided', 'streaming', 'primary', 'replica',
+                                               'slot', 'WARN', 'HOLD', 'PARKED'], secs=15)[-12:]
+        out['nodes'][sl] = row
+    code, rep = psql_local(n1['id'], 'select application_name, state, sync_state, client_addr '
+                                     'from pg_stat_replication order by 1')
+    out['pg_stat_replication'] = rep.splitlines()
+    out['streaming'] = sum(1 for x in rep.splitlines() if '|streaming|' in x)
+    # wal_keep_size = data file system / 8, clamped to 96 MB .. 2 GB
+    fs_kb = int(out['nodes'][1]['df'].split()[1])
+    want_mb = max(96, min(2048, fs_kb // 8 // 1024))
+    out['wal_keep_expected_mb'] = want_mb
+    names = sorted(r['name'] for s, r in out['nodes'].items() if s != 1)
+    apps = sorted(x.split('|')[0] for x in rep.splitlines() if x)
+    out['pass'] = (out['streaming'] == expect - 1 and all(r['slots'] == '0' for r in out['nodes'].values())
+                   and out['nodes'][1]['in_recovery'] == 'f'
+                   and all(r['in_recovery'] == 't' for s, r in out['nodes'].items() if s != 1))
+    out['application_names'] = apps
+    out['replica_names'] = names
+    return record(out)
+
+
+def pm_start(node_id):
+    return psql_local(node_id, 'select pg_postmaster_start_time()')[1]
+
+
+def s2rep(n='1'):
+    """Terminate the slot-1 machine under writes while the replicas run: the replacement
+    restores, and the RUNNING replicas reconnect and stream again without a restart and
+    without any replication-slot error. RPO 0."""
+    tag = f's2rep{n}-{int(time.time())}'
+    sum0 = checksum()
+    n0 = slot_node(1)
+    reps = {s: slot_node(s) for s in (2, 3)}
+    before = {s: pm_start(r['id']) for s, r in reps.items()}
+    wstart(tag)
+    time.sleep(20)
+    t0 = time.time()
+    api('POST', f"/api/nodes/{n0['id']}/terminate", {'reason': 'pg harness S2 primary rebuilt'})
+    say('terminate', n0['name'], 'replicas', {s: r['name'] for s, r in reps.items()})
+    wait_down(tag, 180)
+    wait_outage_over(tag, 1800)
+    t_up = time.time()
+    say('writes back after', round(t_up - t0), 's')
+    err = None
+    try:
+        wait(lambda: all_streaming(3), 900, 10, 'both replicas streaming again')
+    except TimeoutError as e:
+        err = str(e)
+    t_stream = time.time()
+    time.sleep(10)
+    wstop(tag)
+    n1 = slot_node(1)
+    after = {s: pm_start(r['id']) for s, r in reps.items()}
+    rlogs = {s: node_logs(r['id'], f'{int(time.time() - t0) + 60}s',
+                          ['slot', 'streaming', 'replication', 'FATAL', 'PARKED', 'copying', 'restart'], secs=20)[-25:]
+             for s, r in reps.items()}
+    slot_errs = [x for v in rlogs.values() for x in v if 'replication slot' in x]
+    p1logs = node_logs(n1['id'], f'{int(time.time() - t0) + 60}s',
+                       ['restored', 'decided', 'replica_', 'slot', 'timeline', 'WAIT', 'HOLD'], secs=20)[-20:] if n1 else []
+    rep = psql_local(n1['id'], 'select application_name, state from pg_stat_replication')[1] if n1 else ''
+    v = verify(tag)
+    sum1 = checksum()
+    r = judge('S2 primary rebuilt under running replicas', v, 900,
+              extra={'node_before': n0['name'], 'node_after': n1 and n1['name'],
+                     'terminate_to_writes_s': round(t_up - t0, 1), 'terminate_to_all_streaming_s': round(t_stream - t0, 1),
+                     'replica_postmaster_start_before': before, 'replica_postmaster_start_after': after,
+                     'replicas_restarted': before != after, 'replication_slot_errors': slot_errs,
+                     'pg_stat_replication': rep.splitlines(), 'dataset_intact': sum0 == sum1,
+                     'errors': [err] if err else [], 'replica_logs': rlogs, 'primary_logs': p1logs})
+    if err or slot_errs or before != after or sum0 != sum1:
+        r['pass'] = False
+        record({'scenario': 'S2 primary rebuilt (replica criteria)', 'pass': False,
+                'notes': 'see previous row: streaming/slot errors/replica restart/data set'})
+    return r
+
+
+PROBE_FIND = "find / -xdev -name probe-postgres.sh -path '*postgres*' 2>/dev/null | head -1"
+FILL2 = '/var/lib/orc-postgres/reserve/pgt-fill.reserve'
+
+
+def readiness(n):
+    """Probe exit code on the node, the pool's endpoints, and what the names resolve to."""
+    code, out = nexec(n['id'], f'p=$({PROBE_FIND}); cd $(dirname $p) && ./probe-postgres.sh; echo "probe_exit=$?"; '
+                               'ls /var/lib/orc-postgres/state/ 2>/dev/null || ls /var/lib/orc-postgres/')
+    try:
+        eps = endpoints()
+    except Exception as e:  # noqa: BLE001
+        eps = str(e)
+    res = csh(f'getent ahostsv4 {HOST} | head -3; echo ---; getent ahostsv4 {POOL}-{n.get("pool_slot")}.{PROJ}.internal | head -1')[1]
+    return {'probe': out.strip()[-400:], 'endpoints': eps, 'resolve': res.strip()}
+
+
+def slot_map():
+    return {n.get('pool_slot'): f"{n['name']}:{n['state']}{':baking' if n.get('baking') else ''}" for n in nodes()}
+
+
+def diskfull(grow_to='20', burst='300000', hold='60', cap='1500'):
+    """Fill the primary's App-data file system under writes until PostgreSQL panics. Expect a
+    restart READ-ONLY (DISK FULL warning, default_transaction_read_only on, reserve given back,
+    probe unready), reads served, writes refused. Then grow app_data_gib: the roll takes the
+    not-serving slot-1 machine first, writes come back, 0 acked rows lost.
+    The fill file sits under reserve/ as *.reserve, which no capture takes."""
+    import threading
+    n0 = slot_node(1)
+    # slot names (<pool>-<slot>) are the DNS names; a replacement node's own name is not
+    own = f"{POOL}-1.{PROJ}.internal"
+    multi = len([n for n in nodes() if not n.get('baking')]) > 1
+    sum0 = checksum()
+    tag = f'df-{int(time.time())}'
+    code, dev = nexec(n0['id'], 'stat -L -c %d /var/lib/orc-postgres/primary /var/lib/orc-postgres/reserve; '
+                                'ls -la /var/lib/orc-postgres/reserve; systemctl show postgres -p NRestarts')
+    say('devices/reserve', dev.strip())
+    wstart(tag)
+    time.sleep(10)
+    code, out = nexec(n0['id'], f"avail=$(df -B1 --output=avail /var/lib/orc-postgres/primary | tail -1); "
+                                f"fallocate -l $((avail - 64*1024*1024)) {FILL2}; df -h /var/lib/orc-postgres/primary | tail -1")
+    say('filled to 64 MB free', code, out.strip())
+    t_fill = time.time()
+    lag_load(int(burst), 2000)
+    try:
+        wait_down(tag, 600)
+    except TimeoutError:
+        say('writer never failed while full')
+    t_down = time.time()
+    csh(f'systemctl stop {unit("lag")}; systemctl reset-failed {unit("lag")} 2>/dev/null; true')
+
+    def ro():
+        c, o = psql_local(n0['id'], 'show default_transaction_read_only')
+        return o if c == 0 and o == 'on' else None
+    try:
+        wait(ro, 600, 5, 'node 1 back up read-only')
+        t_ro = time.time()
+    except TimeoutError:
+        t_ro = None
+    say('read-only at', t_ro and round(t_ro - t_down, 1))
+    time.sleep(15)
+    st = {'read_only': psql_local(n0['id'], 'show default_transaction_read_only')[1],
+          'nrestarts_1': nexec(n0['id'], 'systemctl show postgres -p NRestarts; systemctl is-active postgres; '
+                                         'df -h /var/lib/orc-postgres/primary | tail -1; '
+                                         'ls -la /var/lib/orc-postgres/reserve')[1].strip()}
+    st['readiness'] = readiness(n0)
+    pw = f'PGPASSWORD="$(cat {D}/pw)"'
+    st['read_via_own_name'] = csh(f'{pw} psql -X -tAc "select count(*) from ledger" '
+                                  f'"host={own} user=admin dbname=app sslmode=require connect_timeout=5" 2>&1')[1].strip()[-200:]
+    st['write_via_own_name'] = csh(f'{pw} psql -X -tAc "insert into ledger(id,writer) values (1,\'df\')" '
+                                   f'"host={own} user=admin dbname=app sslmode=require connect_timeout=5" 2>&1')[1].strip()[-200:]
+    st['write_via_pool_name'] = csh(f'{pw} psql -X -tAc "insert into ledger(id,writer) values (2,\'df\')" '
+                                    f'"host={HOST} user=admin dbname=app sslmode=require connect_timeout=5" 2>&1')[1].strip()[-200:]
+    st['logs'] = node_logs(n0['id'], f'{int(time.time() - t_fill) + 60}s',
+                           ['No space', 'PANIC', 'DISK FULL', 'READ-ONLY', 'read-only', 'reserve', 'HOLD',
+                            'app failed', 'terminat'], secs=20)[-20:]
+    st['writer_events'] = ev(tag)[-6:]
+    st['pool_warnings'] = pool().get('warnings')
+    st['node_warnings'] = (slot_node(1) or {}).get('warnings')
+    if multi:
+        st['replicas'] = psql_local(n0['id'], 'select application_name, state from pg_stat_replication')[1]
+    say('while read-only', json.dumps(st, indent=1)[:3000])
+    time.sleep(int(hold))
+    st['nrestarts_2'] = nexec(n0['id'], 'systemctl show postgres -p NRestarts; systemctl is-active postgres')[1].strip()
+    # the grow, with the slot -> machine map sampled every 5 s
+    seen = []
+    stop = threading.Event()
+
+    def sampler():
+        last = None
+        while not stop.is_set():
+            try:
+                m = slot_map()
+                if m != last:
+                    seen.append((round(time.time() - t_grow, 1), m))
+                    say('slots', m)
+                    last = m
+            except Exception:  # noqa: BLE001
+                pass
+            stop.wait(5)
+    t_grow = time.time()
+    r = put_pool({'app_data_gib': int(grow_to)})
+    say('app_data_gib ->', grow_to, 'version', r.get('version'))
+    th = threading.Thread(target=sampler, daemon=True)
+    th.start()
+    up = True
+    try:
+        wait(lambda: writer_state(tag) == 'up', int(cap), 5, 'writes back')
+    except TimeoutError as e:
+        up = False
+        say(e)
+    t_up = time.time()
+    settle_err = None
+    if multi and up:
+        try:
+            wait(lambda: all_streaming(3) and len([n for n in nodes() if not n.get('baking')]) == 3
+                 and all(n['state'] == 'online' for n in nodes()), int(cap), 10, 'roll done, 2 streaming')
+        except TimeoutError as e:
+            settle_err = str(e)
+    t_done = time.time()
+    stop.set()
+    time.sleep(10)
+    wstop(tag)
+    n1 = slot_node(1)
+    after = nexec(n1['id'], "df -h /var/lib/orc-postgres/primary | tail -1; ls -la /var/lib/orc-postgres/reserve; "
+                            "sudo -u postgres psql -X -tAc 'show default_transaction_read_only' -h /var/run/postgresql"
+                  )[1].strip() if n1 else None
+    first_changed = None
+    if seen:
+        base = seen[0][1]
+        for t, m in seen[1:]:
+            ch = [s for s in m if m.get(s) != base.get(s)]
+            if ch:
+                first_changed = {'t': t, 'slots': ch, 'map': m}
+                break
+    v = verify(tag)
+    sum1 = checksum()
+    res = {'scenario': f'disk full on the primary ({"3" if multi else "1"} node)', 'rpo_rows': v['lost_acked'],
+           'outages': v['outages'], 'acked': v['acked'], 'rto_s': rto_max(v),
+           'fill_to_writer_down_s': round(t_down - t_fill, 1), 'down_to_read_only_s': t_ro and round(t_ro - t_down, 1),
+           'while_read_only': st, 'grow_to_writes_s': round(t_up - t_grow, 1), 'grow_to_settled_s': round(t_done - t_grow, 1),
+           'recovered': up, 'settle_error': settle_err, 'first_replaced': first_changed, 'slot_timeline': seen,
+           'node_before': n0['name'], 'node_after': n1 and n1['name'], 'after': after,
+           'dataset_intact': sum0 == sum1, 'method': 'fallocate reserve/pgt-fill.reserve to 64 MB free + bulk INSERT'}
+    ro_ok = st['read_only'] == 'on' and 'read-only' in st['write_via_own_name'] and st['read_via_own_name'].isdigit()
+    probe_unready = 'probe_exit=0' not in st['readiness']['probe']
+    res['read_only_ok'] = ro_ok
+    res['probe_unready'] = probe_unready
+    res['first_replaced_slot1'] = bool(first_changed and first_changed['slots'] == [1]) if multi else None
+    res['pass'] = up and ro_ok and probe_unready and v['lost_acked'] == 0 and sum0 == sum1 \
+        and (not multi or (res['first_replaced_slot1'] and not settle_err))
+    return record(res)
+
+
 SCENARIOS = {'lag', 's9', 's1', 's2agent', 's2reboot', 's3', 's4', 's5', 's6', 's7', 's15', 's17', 's18', 's19',
-             'upgrade', 'downgrade', 's5off'}
+             'upgrade', 'downgrade', 's5off', 'check', 's2rep', 'diskfull'}
 
 
 def main():
