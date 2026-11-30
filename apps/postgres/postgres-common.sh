@@ -14,8 +14,8 @@
 #   /var/lib/orc-postgres/tls       the postgres account's copies of the certificates and
 #                                   keys the server uses, re-staged on every start.
 #   /var/lib/orc-postgres/state     machine-local facts that must never travel with the
-#                                   data to another machine: the last peers list, this
-#                                   machine's role, the marker that this machine opened the
+#                                   data to another machine: the last peers list, the
+#                                   marker that this machine opened the
 #                                   primary's cluster, the recovery, parked and disk-full
 #                                   states, the empty stand-in.
 
@@ -25,6 +25,7 @@
 # pg_init_major when it runs the binaries of one PostgreSQL major.
 # Every variable a flag fills starts empty here, whatever the environment held.
 PG_VERSION_ARG=
+PRIMARY=
 PEERS=
 DB_NAME=
 DB_SUPERUSER=
@@ -67,6 +68,7 @@ pg_parse_args() {
 		esac
 		case $name in
 		version) PG_VERSION_ARG=$value ;;
+		primary) PRIMARY=$value ;;
 		peers) PEERS=$value ;;
 		db-name) DB_NAME=$value ;;
 		db-superuser) DB_SUPERUSER=$value ;;
@@ -138,8 +140,6 @@ pg_init() {
 	# restore onto a new machine does not bring it along.
 	STATE_DIR="$APP_ROOT/state"
 	PEERS_CACHE="$STATE_DIR/peers"
-	# "primary" or "replica", written by every start once it knows; the capture hook reads it.
-	ROLE_FILE="$STATE_DIR/role"
 	# This machine opened the primary's cluster; holds the cluster's system identifier.
 	PRIMARY_OPEN="$STATE_DIR/writer-open"
 	# The primary is deciding, copying or upgrading; the capture hook refuses while it exists.
@@ -244,88 +244,25 @@ pg_running() {
 
 # --- Which machine this is ---------------------------------------------------------------
 #
-# The peers list names every machine of the database, one per line; its first entry is
-# the primary. A machine finds itself in the list through its own server certificate: it
-# is the entry one of the certificate's names (subjectAltName, DNS or IP) equals. Nothing
-# else identifies it: no DNS lookup, no number read out of a name. With no list the
-# machine runs alone, as the primary.
+# The primary param says it: "true" (the default) makes this machine the primary, which
+# needs nothing else to run alone; "false" makes it a replica of the first peers entry.
+# By convention the peers list names the primary first, then every replica.
 
-# The host part of a peers entry as it is compared: lower case, no :port, no final dot.
-pg_entry_host() {
-	pg_split_host "$1"
-	printf '%s\n' "${PEER_HOST%.}" | tr 'A-Z' 'a-z'
+# Sets PG_ROLE (primary or replica) from the primary param; exits on anything but true
+# or false.
+pg_role() {
+	case "${PRIMARY:-true}" in
+	true) PG_ROLE=primary ;;
+	false) PG_ROLE=replica ;;
+	*) pg_fail "primary must be true or false, got '$PRIMARY'" ;;
+	esac
 }
 
-# The names a certificate file carries, one per line, lower case. A wildcard name stays
-# as written, so it never equals an entry.
-pg_cert_names() {
-	openssl x509 -in "$1" -noout -ext subjectAltName 2>/dev/null |
-		sed -n '2,$p' | tr ',' '\n' |
-		sed 's/^[[:space:]]*//; s/[[:space:]]*$//; s/^DNS://; s/^IP Address://; s/\.$//' |
-		tr 'A-Z' 'a-z' | grep -v '^$' || true
-}
-
-# Sets PRIMARY_ENTRY, SELF_ENTRY and PG_ROLE (primary or replica) from the peers list in
-# file $1 and the server certificate in file $2. Returns 1, with IDENTITY_ERROR saying
-# why, when the certificate names no entry of a list, or more than one.
-pg_identify() {
-	PRIMARY_ENTRY="" SELF_ENTRY="" IDENTITY_ERROR=""
-	if [ ! -s "$1" ]; then
-		PG_ROLE=primary
-		return 0
-	fi
-	PRIMARY_ENTRY=$(sed -n 1p "$1")
-	names=""
-	if [ -n "$2" ] && [ -s "$2" ]; then
-		names=$(pg_cert_names "$2")
-	fi
-	matches=0 self=""
-	while IFS= read -r entry || [ -n "$entry" ]; do
-		[ -n "$entry" ] || continue
-		if [ -n "$names" ] && printf '%s\n' "$names" | grep -qxF -- "$(pg_entry_host "$entry")"; then
-			matches=$((matches + 1))
-			self=$entry
-		fi
-	done <"$1"
-	if [ "$matches" -ne 1 ]; then
-		if [ "$matches" -eq 0 ]; then
-			IDENTITY_ERROR="this machine's server certificate names none of the peers entries"
-		else
-			IDENTITY_ERROR="this machine's server certificate names $matches of the peers entries"
-		fi
-		IDENTITY_ERROR="$IDENTITY_ERROR, so it cannot tell which machine it is. Certificate names: $(printf '%s' "${names:-none}" | tr '\n' ' '); peers: $(tr '\n' ' ' <"$1" | sed 's/ *$//'). Give each machine a server certificate that names its own peers entry, and no other"
-		return 1
-	fi
-	SELF_ENTRY=$self
-	if [ "$SELF_ENTRY" = "$PRIMARY_ENTRY" ]; then
-		PG_ROLE=primary
-	else
-		PG_ROLE=replica
-	fi
-	return 0
-}
-
-# The other machines of the database, one per line: the peers list in file $1 without
-# this machine's own entry.
+# The entries of the peers list in file $1 after the first, one per line: on the primary,
+# the other machines of the database (the first entry is the primary itself).
 pg_other_entries() {
 	[ -s "$1" ] || return 0
-	while IFS= read -r entry || [ -n "$entry" ]; do
-		[ -n "$entry" ] || continue
-		[ "$entry" = "$SELF_ENTRY" ] && continue
-		echo "$entry"
-	done <"$1"
-}
-
-# The replication slot a replica holds on the primary, named after its own peers entry:
-# lower-case letters, digits and _ only, as PostgreSQL requires, and at most 63 characters
-# (a longer name is cut and ends in a checksum of the whole entry, so two stay apart).
-pg_slot_name() {
-	n=$(printf '%s' "$1" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9_' '_')
-	if [ "${#n}" -gt 63 ]; then
-		sum=$(printf '%s' "$1" | cksum | cut -d' ' -f1)
-		n="$(printf '%s' "$n" | cut -c1-52)_$(printf '%010d' "$sum")"
-	fi
-	echo "$n"
+	sed '1d; /^$/d' "$1"
 }
 
 pg_is_primary() {

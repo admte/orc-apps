@@ -17,8 +17,7 @@ set -eu
 #
 # Only the primary keeps anything in the durable root. A replica's root is empty, so it
 # has nothing to make consistent, and a primary whose postmaster is down is already at
-# rest. Which one this machine is, the start phase records in the machine-local state;
-# with no record, no start has run and nothing is running. A non-zero exit here skips the capture, so it is reserved for a checkpoint that
+# rest. --primary is the app's primary param, as the start phase is given it. A non-zero exit here skips the capture, so it is reserved for a checkpoint that
 # was asked for and refused.
 #
 # The hook runs on every capture, every few minutes, so its ordinary outcomes are not
@@ -29,13 +28,14 @@ PG_PHASE=hook_pre
 # shellcheck source=postgres-common.sh
 . "$SCRIPT_DIR/postgres-common.sh"
 
-PG_FLAGS="$PG_LOCAL_FLAGS"
+PG_FLAGS="primary $PG_LOCAL_FLAGS"
 pg_parse_args "$@"
 pg_init
+pg_role
 CHECKPOINT_AFTER_MB=64
 
 # A replica keeps nothing durable here.
-if [ "$(cat "$ROLE_FILE" 2>/dev/null)" != primary ]; then
+if ! pg_is_primary; then
 	sync
 	exit 0
 fi

@@ -5,11 +5,11 @@ set -eu
 # the postgres account, so PostgreSQL is the service's own process and the stop signal
 # (SIGINT, fast shutdown) reaches it directly. Nothing else runs beside it.
 #
-# Which machine this is. The peers list names every machine of the database, one per line;
-# the first entry is the primary, and this machine is the entry its own server certificate
-# names (postgres-common.sh, pg_identify). The primary keeps its cluster in the durable root
-# and owns the superuser login and the database; every other machine is a streaming replica
-# of it. With no peers list the machine runs alone, as the primary.
+# Which machine this is. The primary param says it: true (the default) for the primary,
+# false for a replica. The primary keeps its cluster in the durable root and owns the
+# superuser login and the database; a replica streams from the first entry of the peers
+# list, which by convention names the primary first and then every replica. A primary
+# needs no peers list to run alone.
 #
 # Authentication: the postgres account has no password and is reachable over the Unix
 # socket alone. The superuser login the app creates (db_superuser) uses SCRAM, and TLS is
@@ -22,13 +22,15 @@ set -eu
 # Recovery and durability. Replication is asynchronous, so losing the primary loses at
 # most the replication lag -- provided the newest copy is never thrown away:
 #
-# 1. The first peers entry is always the primary. No replica is promoted, nothing moves
-#    the primary, and a running primary keeps running whatever else is unreachable.
+# 1. The machine started with primary=true is always the primary. No replica is promoted,
+#    nothing moves the primary, and a running primary keeps running whatever else is
+#    unreachable.
 # 2. A primary that cannot be sure it holds the newest data proves it before taking
 #    writes. A marker in the machine-local state, keyed by the cluster's system identifier,
 #    says this machine opened this cluster before (a restart, a reboot): its data is the
 #    newest by construction and it asks nobody. Otherwise (a restored cluster, a first
-#    start) it asks every other machine in the peers list where its data ends
+#    start) it asks every peers entry after the first (the first names the primary
+#    itself) where its data ends
 #    (IDENTIFY_SYSTEM and TIMELINE_HISTORY over a certificate-authenticated replication
 #    connection; a machine holding no cluster answers "empty" through a stand-in server).
 #    Any machine that does not answer -> WAIT, asking again with a pause doubling from 5 s
@@ -44,11 +46,12 @@ set -eu
 # A position is (system identifier, timeline, WAL position); data A contains data B when
 # they share the identifier and B's position lies on A's history (postgres-position.sh).
 #
-# Replication slots. Each replica holds a physical slot on the primary named after its own
-# peers entry, so the primary keeps the WAL it still needs. The replica creates it: as
-# part of every copy (pg_basebackup -C, dropping an old one of the same name first), and
-# before streaming on data it keeps. The primary drops only slots it has given up
-# (wal_status 'lost') that nothing streams from.
+# WAL retention. No replication slots: the primary keeps a fixed amount of WAL
+# (wal_keep_size, an eighth of the data volume, at most 2 GB) whether or not a replica
+# needs it, so no replica can fill the primary's disk. A replica that falls further
+# behind than that cannot stream again: its walreceiver keeps failing with "requested WAL
+# segment ... has already been removed" and it serves stale reads until it is restarted;
+# then its start finds it cannot catch up and copies afresh.
 #
 # Major versions. The version is the PostgreSQL major. A primary holding data of an older
 # major upgrades it in place with pg_upgrade --link (postgres-upgrade.sh has the steps and
@@ -61,7 +64,7 @@ set -eu
 # of the volume, and a start that finds it full gives the reserve back and runs read-only.
 #
 # Exit or hold. A setup error the same start would hit again (not root, a missing binary,
-# a bad value, missing certificates, a certificate that names no peers entry) exits
+# a bad value, missing certificates, a replica with no peers list) exits
 # non-zero with the reason. A start that stops where exiting could lose data holds
 # instead: it logs "HOLD:" with the reason every ten minutes and keeps the server down
 # until the app is restarted, because a supervisor may replace a machine whose app keeps
@@ -92,7 +95,7 @@ PG_PHASE=start
 # shellcheck source=postgres-upgrade.sh
 . "$SCRIPT_DIR/postgres-upgrade.sh"
 
-PG_FLAGS="version peers db-name db-superuser db-password-file max-connections
+PG_FLAGS="version primary peers db-name db-superuser db-password-file max-connections
 ca-file server-cert-file server-key-file client-cert-file client-key-file $PG_LOCAL_FLAGS"
 pg_parse_args "$@"
 pg_init
@@ -222,27 +225,23 @@ stage_tls() {
 	pg_note "staged the TLS material dir=$TLS_DIR ca=$PG_HAVE_CA client=$PG_HAVE_CLIENT"
 }
 
-# Which machine this is, from the peers list and the server certificate supplied; exits
-# when the certificate names no peers entry, or more than one. Records the role for the
-# capture hook.
+# Which machine this is, from the primary param; a replica needs the primary's name (the
+# first peers entry) and the certificates to reach it.
 identify() {
-	cert=""
-	[ -e "$TLS_DIR/server.self-signed" ] || cert="$TLS_DIR/server.crt"
-	pg_identify "$PEERS_CACHE" "$cert" || pg_fail "$IDENTITY_ERROR"
+	pg_role
+	PRIMARY_ENTRY=""
+	[ ! -s "$PEERS_CACHE" ] || PRIMARY_ENTRY=$(sed -n 1p "$PEERS_CACHE")
 	if pg_is_primary; then
-		if [ -n "$SELF_ENTRY" ]; then
-			pg_note "this machine is $SELF_ENTRY, the first peers entry: the primary"
-		fi
-	else
-		SLOT_NAME=$(pg_slot_name "$SELF_ENTRY")
-		pg_note "this machine is $SELF_ENTRY: a replica of $PRIMARY_ENTRY, the first peers entry (replication slot $SLOT_NAME)"
-		[ "$PG_HAVE_CLIENT" = yes ] ||
-			pg_fail "this machine is a replica: it needs client_cert and client_key to authenticate to the primary"
-		[ "$PG_HAVE_CA" = yes ] ||
-			pg_fail "this machine is a replica: it needs ca to verify the primary"
+		pg_note "this machine is the primary"
+		return 0
 	fi
-	echo "$PG_ROLE" >"$ROLE_FILE.new"
-	mv -f "$ROLE_FILE.new" "$ROLE_FILE"
+	[ -n "$PRIMARY_ENTRY" ] ||
+		pg_fail "this machine is a replica (primary=false) but no peers list names the primary to copy from; give peers, with the primary first"
+	pg_note "this machine is a replica of $PRIMARY_ENTRY, the first peers entry"
+	[ "$PG_HAVE_CLIENT" = yes ] ||
+		pg_fail "this machine is a replica: it needs client_cert and client_key to authenticate to the primary"
+	[ "$PG_HAVE_CA" = yes ] ||
+		pg_fail "this machine is a replica: it needs ca to verify the primary"
 }
 
 # Memory and WAL sizes from this machine, in MB, into TUNE_* for write_config.
@@ -253,6 +252,10 @@ identify() {
 #                         room for bulk loads to checkpoint on time rather than on size,
 #                         without letting pg_wal take over a small volume
 #   min_wal_size          an eighth of that, at least 32 MB (two segments)
+#   wal_keep_size         an eighth of the file system, 96 MB to 2 GB: the WAL the primary
+#                         keeps for replicas that fall behind or restart (no slots). Never
+#                         more than max_wal_size, so pg_wal stays near max_wal_size and
+#                         the disk reserve's 2 % stays on top of it
 size_from_machine() {
 	mem_kb=$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo 2>/dev/null || true)
 	case "$mem_kb" in '' | *[!0-9]*) mem_kb=1048576 ;; esac
@@ -267,7 +270,9 @@ size_from_machine() {
 	case "$fs_kb" in '' | *[!0-9]*) fs_kb=4194304 ;; esac
 	TUNE_MAX_WAL_MB=$(clamp $((fs_kb / 1024 / 4)) 96 4096)
 	TUNE_MIN_WAL_MB=$(clamp $((TUNE_MAX_WAL_MB / 8)) 32 1024)
-	pg_note "sized from the machine memory=${mem_mb}MB fs=$((fs_kb / 1024))MB shared_buffers=${TUNE_SHARED_BUFFERS_MB}MB effective_cache_size=${TUNE_CACHE_MB}MB max_wal_size=${TUNE_MAX_WAL_MB}MB"
+	TUNE_WAL_KEEP_MB=$(clamp $((fs_kb / 1024 / 8)) 96 2048)
+	[ "$TUNE_WAL_KEEP_MB" -le "$TUNE_MAX_WAL_MB" ] || TUNE_WAL_KEEP_MB=$TUNE_MAX_WAL_MB
+	pg_note "sized from the machine memory=${mem_mb}MB fs=$((fs_kb / 1024))MB shared_buffers=${TUNE_SHARED_BUFFERS_MB}MB effective_cache_size=${TUNE_CACHE_MB}MB max_wal_size=${TUNE_MAX_WAL_MB}MB wal_keep_size=${TUNE_WAL_KEEP_MB}MB"
 }
 
 clamp() {
@@ -298,8 +303,8 @@ stage_peers() {
 
 # The settings this app owns, written to an include directory so the files initdb (or
 # pg_basebackup) produced stay untouched, and regenerated on every start. The role decides
-# the rest: a primary has no standby settings; a standby streams from the primary through
-# its replication slot; a parked standby has nothing to stream from. postgresql.auto.conf is
+# the rest: a primary has no standby settings; a standby streams from the primary; a
+# parked standby has nothing to stream from. postgresql.auto.conf is
 # read after this directory, so any connection settings an older version or a copy left
 # there are removed first.
 write_config() {
@@ -329,15 +334,12 @@ ssl_key_file = '$TLS_DIR/server.key'
 ssl_min_protocol_version = 'TLSv1.2'
 password_encryption = scram-sha-256
 
-# Streaming replication. Each replica holds a physical slot on the primary, named after
-# its peers entry, so the primary keeps exactly the WAL its replicas still need; no extra
-# WAL is kept by size. The slot's hold is bounded: past max_slot_wal_keep_size the primary
-# gives the slot up rather than fill its disk, and that replica copies afresh.
+# Streaming replication, with no replication slots: the primary keeps wal_keep_size of
+# WAL for its replicas, sized from the data volume, and never more. A replica further
+# behind than that copies afresh at its next start.
 wal_level = replica
 max_wal_senders = 16
-max_replication_slots = 16
-wal_keep_size = 0
-max_slot_wal_keep_size = '${TUNE_MAX_WAL_MB}MB'
+wal_keep_size = '${TUNE_WAL_KEEP_MB}MB'
 hot_standby = on
 hot_standby_feedback = on
 recovery_target_timeline = 'latest'
@@ -384,7 +386,6 @@ CONF
 		{
 			echo "# Written by the postgres app on every start. Edits here are lost on restart."
 			echo "primary_conninfo = '$(primary_conninfo)'"
-			echo "primary_slot_name = '$SLOT_NAME'"
 		} >"$conf_dir/orc-standby.conf"
 		: >"$pgdata/standby.signal"
 		;;
@@ -776,7 +777,7 @@ copy_from() {
 
 # One private session on the primary's cluster before it opens: replay and start a new
 # timeline when asked (promote=yes), reconcile the roles and the database when a password
-# was supplied, and drop the replication slots given up for good.
+# was supplied, and drop replication slots earlier versions of this app left behind.
 open_session() {
 	pgdata=$1
 	password=$2
@@ -844,7 +845,7 @@ SQL
 		fi
 		mv -f "$ext_sql" "$ext_sql.done"
 	fi
-	[ "$status" -ne 0 ] || reconcile_slots || status=$?
+	[ "$status" -ne 0 ] || drop_old_slots || status=$?
 	stop_server "$pgdata"
 	if [ "$status" -ne 0 ]; then
 		cat "$BOOTSTRAP_LOG" >&2
@@ -852,13 +853,24 @@ SQL
 	fi
 }
 
-# Each replica creates its own slot (see "Replication slots" above), so the primary keeps
-# no list of them. It drops a slot only once it has given the slot up -- the WAL the slot
-# held is gone, so no replica can stream from it again -- and nothing streams from it.
-reconcile_slots() {
+# Earlier versions of this app held a physical replication slot per replica: replica_<N>,
+# or the replica's peers entry in lower case with every other character made _. Nothing
+# streams through them any more, and a slot left behind would pin WAL for good, so each
+# start drops the inactive ones. Slots of any other name are left alone.
+drop_old_slots() {
+	names=" "
+	if [ -s "$PEERS_CACHE" ]; then
+		names=" $(tr 'A-Z' 'a-z' <"$PEERS_CACHE" | sed 's/[^a-z0-9_]/_/g' | tr '\n' ' ')"
+	fi
 	for slot in $(psql_local -d postgres -A -t -c \
-		"SELECT slot_name FROM pg_replication_slots WHERE slot_type = 'physical' AND NOT active AND wal_status = 'lost'"); do
-		pg_note "dropping replication slot $slot: its WAL is gone, so no replica can use it again"
+		"SELECT slot_name FROM pg_replication_slots WHERE slot_type = 'physical' AND NOT active"); do
+		case "$slot" in
+		replica_[0-9]*) ;;
+		*)
+			case "$names" in *" $slot "*) ;; *) continue ;; esac
+			;;
+		esac
+		pg_note "dropping replication slot $slot, left by an earlier version of this app; nothing uses it"
 		# Slot names are lower-case letters, digits and _ only, so the quoting is safe.
 		psql_local -d postgres -c "SELECT pg_drop_replication_slot('$slot')" >/dev/null || true
 	done
@@ -1006,7 +1018,6 @@ serve_old_major() {
 	old=$2
 	pg_use_major "$old"
 	write_config "$pgdata" standby
-	ensure_slot || true
 	trap 'stop_server "$pgdata"; exit 0' INT TERM HUP
 	log="$STATE_DIR/old-major.log"
 	: >"$log"
@@ -1059,14 +1070,13 @@ park() {
 }
 
 # Streams from the primary on a private postmaster until this replica holds the primary's
-# position as it was when asked. Fails when streaming does not get there within 120 s
-# (the slot is missing WAL this replica needs, or the primary gave the slot up).
+# position as it was when asked. Fails when streaming does not get there within 120 s,
+# which is what happens when the primary no longer keeps the WAL this replica needs.
 catch_up() {
 	pgdata=$1
 	target=$2
 	timeout=120
 	write_config "$pgdata" standby
-	ensure_slot || return 1
 	if ! start_private "$pgdata"; then
 		cat "$BOOTSTRAP_LOG" >&2
 		pg_hold "this replica's cluster did not start"
@@ -1095,10 +1105,8 @@ catch_up() {
 	return 1
 }
 
-# Copies the primary into an empty data directory, creating this replica's slot on the
-# primary as part of the copy (pg_basebackup -C), after dropping an old slot of the same
-# name: one the primary gave up cannot be streamed from again, and a copy needs WAL from
-# its own start on. Until the primary answers, the stand-in answers for this machine as
+# Copies the primary into an empty data directory; -X stream carries the WAL the copy
+# needs with it. Until the primary answers, the stand-in answers for this machine as
 # empty, so a primary deciding whether anyone holds newer data does not wait on a machine
 # that holds none.
 seed_replica() {
@@ -1127,8 +1135,8 @@ seed_replica() {
 		standin_stop
 		pg_use_major "$PG_MAJOR"
 		prepare_dir "$pgdata"
-		if drop_slot && pg_as_postgres "$PG_BIN/pg_basebackup" -D "$pgdata" -X stream --checkpoint=fast \
-			-C -S "$SLOT_NAME" --no-password -d "$(primary_conninfo)" 2>"$log"; then
+		if pg_as_postgres "$PG_BIN/pg_basebackup" -D "$pgdata" -X stream --checkpoint=fast \
+			--no-password -d "$(primary_conninfo)" 2>"$log"; then
 			break
 		fi
 		pg_warn "copying from $PRIMARY_ENTRY failed, retrying in ${SEED_INTERVAL}s: $(tail -n 2 "$log" 2>/dev/null | tr '\n' ' ')"
@@ -1138,7 +1146,7 @@ seed_replica() {
 	rm -f "$log" "$pgdata/standby.signal"
 	sed -i '/^[[:space:]]*primary_conninfo[[:space:]]*=/d; /^[[:space:]]*primary_slot_name[[:space:]]*=/d' \
 		"$pgdata/postgresql.auto.conf" 2>/dev/null || true
-	pg_note "copied from $PRIMARY_ENTRY, holding slot $SLOT_NAME"
+	pg_note "copied from $PRIMARY_ENTRY"
 	pg_local_position "$pgdata" || true
 }
 
