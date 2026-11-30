@@ -51,10 +51,18 @@ config:
       # generated server certificate. Each one can be passed by hand; `x-source`
       # additionally lets an orchestrator that understands these kinds fill them in
       # automatically, which is a convenience, never a requirement.
+      primary:
+        type: string
+        title: This machine is the primary
+        description: "true for the machine that takes the writes, false for a replica, which keeps a read-only copy of the first machine in the machine list"
+        enum: ["true", "false"]
+        default: "true"
+        x-source:
+          kind: pool.first
       peers:
         type: string
         title: Machines
-        description: Host name of every machine of the database, one per line. The first is the primary, every other one a replica of it; each machine finds its own line through the names on its server certificate.
+        description: Host name of every machine of the database, one per line, the primary first. A replica copies from the first line; the primary asks the others whether one holds newer data before it creates an empty database.
         x-source:
           kind: peers.all
       # The CA that issues the certificates the machines present to each other. Supplying it
@@ -73,7 +81,7 @@ config:
       server_cert:
         type: string
         title: Server certificate
-        description: PEM certificate the listener presents, valid for the names clients dial. With more than one machine it must name this machine's own line of the machine list, and no other line.
+        description: PEM certificate the listener presents, valid for the names clients and replicas dial
         contentMediaType: application/x-pem-file
         x-source:
           kind: tls.cert
@@ -129,14 +137,14 @@ config:
   install:
     command: ["./install-postgres.sh", "--version=${version:-19}"]
     timeout: 15m
-  # Managed service. start-postgres.sh stages the TLS material, finds which machine this
-  # is, initializes or rebuilds the cluster for it, and execs the postmaster under the
-  # postgres account, so PostgreSQL is the service's main process.
+  # Managed service. start-postgres.sh stages the TLS material, initializes or rebuilds
+  # the cluster for this machine, and execs the postmaster under the postgres account, so
+  # PostgreSQL is the service's main process.
   # Sensitive and PEM params arrive as paths of files holding them, never as values. A
   # major upgrade (see postgres-upgrade.sh) runs here too, with writes down while it does.
   start:
-    command: ["./start-postgres.sh", "--version=${version:-19}", "--peers=${peers}",
-              "--db-name=${db_name}", "--db-superuser=${db_superuser}",
+    command: ["./start-postgres.sh", "--version=${version:-19}", "--primary=${primary:-true}",
+              "--peers=${peers}", "--db-name=${db_name}", "--db-superuser=${db_superuser}",
               "--db-password-file=${db_password_file}",
               "--max-connections=${max_connections}", "--ca-file=${ca_file}",
               "--server-cert-file=${server_cert_file}", "--server-key-file=${server_key_file}",
@@ -172,7 +180,7 @@ config:
       - "!pgdata.next/**"
       - "!pgdata.prev/**"
     hook_pre:
-      command: ["./hook-pre-postgres.sh"]
+      command: ["./hook-pre-postgres.sh", "--primary=${primary:-true}"]
       timeout: 5m
   # Packages and the machine-local state; every cluster lives on the App-data volume.
   footprint_gb: 2

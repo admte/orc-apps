@@ -31,10 +31,9 @@
 #     (little space comes back: the data files live on in the new cluster), and so is the
 #     journal. Captures resume: the next one is the first restore point of the new major.
 #  9. The start goes on as ever: roles are reconciled, the extension updates pg_upgrade
-#     wrote are applied, and the server opens. pg_upgrade carries no replication slots: each
-#     replica creates its own as it copies the new data. The planner starts with no
-#     statistics until autovacuum's analyze, or an ANALYZE run by hand, gathers them; the
-#     old major's packages stay installed.
+#     wrote are applied, and the server opens. The planner starts with no statistics
+#     until autovacuum's analyze, or an ANALYZE run by hand, gathers them; the old major's
+#     packages stay installed.
 #
 # Interrupted (power loss, a kill, a failed step), the next start reads the journal:
 #   - "building": nothing of the new cluster was ever started, so the old cluster is intact

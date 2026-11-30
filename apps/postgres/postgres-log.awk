@@ -16,8 +16,8 @@
 #
 # DETAIL, HINT, CONTEXT, STATEMENT, QUERY and LOCATION lines, and the unprefixed lines of a
 # message that spans several, go where the line they belong to went. A replica that cannot
-# reach the primary retries every 5 s; that line is written at most once a minute, with a count
-# of the repeats not shown.
+# reach the primary, or stream from it, retries every 5 s; that line is written at most
+# once a minute, with a count of the repeats not shown.
 #
 # Lines look like log_line_prefix '%m [%p] %q%u@%d ': "2026-10-17 16:46:09.404 UTC [5310]
 # app@app ERROR:  ...", with no user@db for the server's own processes. Plain POSIX awk
@@ -58,9 +58,6 @@ function classify(sev, msg, session) {
 	if (sev == "FATAL")
 		return routine_fatal(msg) ? "info" : "warn"
 	if (sev == "ERROR") {
-		# A replica making sure the primary holds its slot, racing a create of it.
-		if (msg ~ /^replication slot "[a-z0-9_]+" already exists/)
-			return "info"
 		# A statement cancelled on purpose: nothing went wrong.
 		if (msg ~ /^canceling statement due to user request/ || msg ~ /^canceling autovacuum task/)
 			return "info"
@@ -129,7 +126,7 @@ function limit(key, line,    t, note) {
 	}
 	if (msg ~ /^could not connect to the primary server/)
 		dest = limit("connect", line)
-	else if (msg ~ /^could not start WAL streaming/)
+	else if (msg ~ /^could not start WAL streaming/ || msg ~ /^could not receive data from WAL stream/)
 		dest = limit("stream", line)
 	else
 		dest = classify(sev, msg, session)

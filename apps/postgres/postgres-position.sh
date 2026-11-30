@@ -204,14 +204,10 @@ pg_contains() {
 	[ "$b_lsn" -le "$switch" ]
 }
 
-# The application_name this machine connects under: its slot name, or the cluster name
-# for a machine that runs alone.
+# The application_name this machine connects under, which the primary shows for each
+# replica in pg_stat_replication: the machine's host name.
 pg_app_name() {
-	if [ -n "${SELF_ENTRY:-}" ]; then
-		pg_slot_name "$SELF_ENTRY"
-	else
-		echo "$CLUSTER_NAME"
-	fi
+	hostname 2>/dev/null | tr -c 'A-Za-z0-9._-\n' '_' || echo "$CLUSTER_NAME"
 }
 
 # verify-full: the primary's certificate has to be issued by the configured CA and carry
@@ -226,41 +222,6 @@ primary_conninfo() {
 # Runs one replication command on the primary; prints its answer, or its error.
 primary_command() {
 	pg_as_postgres "$PG_BIN/psql" -X -A -t -q -w -d "$(primary_conninfo) replication=true" -c "$1" 2>&1
-}
-
-# This replica's slot on the primary, as READ_REPLICATION_SLOT reports it: "physical|..."
-# when it exists, empty when it does not.
-slot_state() {
-	out=$(primary_command "READ_REPLICATION_SLOT $SLOT_NAME") || out=""
-	case "$out" in
-	physical"|"*) echo "$out" ;;
-	esac
-}
-
-# Makes sure the primary holds this replica's slot before the replica streams on data it
-# keeps; the primary carries no slots over when it is rebuilt from a copy or a restore.
-# A new slot holds WAL from the primary's position now: when the replica needs older WAL
-# that is gone, streaming fails and the replica copies afresh (seed_replica).
-ensure_slot() {
-	[ -z "$(slot_state)" ] || return 0
-	out=$(primary_command "CREATE_REPLICATION_SLOT $SLOT_NAME PHYSICAL RESERVE_WAL") && return 0
-	case "$out" in
-	*"already exists"*) return 0 ;;
-	esac
-	pg_warn "could not make sure the primary holds slot $SLOT_NAME: $(printf '%s' "$out" | tr '\n' ' ')"
-	return 1
-}
-
-# Drops this replica's slot on the primary, if it has one, so a copy can create it afresh
-# (pg_basebackup -C). A slot the primary gave up (its WAL is gone) cannot be used again.
-drop_slot() {
-	[ -n "$(slot_state)" ] || return 0
-	out=$(primary_command "DROP_REPLICATION_SLOT $SLOT_NAME") && {
-		pg_note "dropped this replica's old slot $SLOT_NAME on the primary, to create it afresh"
-		return 0
-	}
-	pg_warn "could not drop slot $SLOT_NAME on the primary: $(printf '%s' "$out" | tr '\n' ' ')"
-	return 1
 }
 
 # What an upgraded primary's data was upgraded from, which it publishes as a setting (see
