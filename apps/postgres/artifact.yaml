@@ -54,9 +54,8 @@ config:
       primary:
         type: string
         title: This machine is the primary
-        description: "true for the machine that takes the writes, false for a replica, which keeps a read-only copy of the first machine in the machine list"
+        description: "true for the machine that takes the writes, false for a replica, which keeps a read-only copy of the first machine in the machine list. Required when the machine list names more than one machine; left out, a single machine is the primary"
         enum: ["true", "false"]
-        default: "true"
         x-source:
           kind: pool.first
       peers:
@@ -143,7 +142,7 @@ config:
   # Sensitive and PEM params arrive as paths of files holding them, never as values. A
   # major upgrade (see postgres-upgrade.sh) runs here too, with writes down while it does.
   start:
-    command: ["./start-postgres.sh", "--version=${version:-19}", "--primary=${primary:-true}",
+    command: ["./start-postgres.sh", "--version=${version:-19}", "--primary=${primary}",
               "--peers=${peers}", "--db-name=${db_name}", "--db-superuser=${db_superuser}",
               "--db-password-file=${db_password_file}",
               "--max-connections=${max_connections}", "--ca-file=${ca_file}",
@@ -180,7 +179,7 @@ config:
       - "!pgdata.next/**"
       - "!pgdata.prev/**"
     hook_pre:
-      command: ["./hook-pre-postgres.sh", "--primary=${primary:-true}"]
+      command: ["./hook-pre-postgres.sh", "--primary=${primary}"]
       timeout: 5m
   # Packages and the machine-local state; every cluster lives on the App-data volume.
   footprint_gb: 2

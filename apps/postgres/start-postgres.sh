@@ -80,6 +80,10 @@ set -eu
 #       them it creates a NEW, EMPTY database, and says so first.
 #   touch /var/lib/orc-postgres/release-parked  a parked replica moves its cluster aside to
 #       replica/standby/parked-<time> (kept) and copies afresh from the primary.
+#   touch /var/lib/orc-postgres/promote-replica  a machine started as the primary while it
+#       holds a replica's copy takes that copy as its data: it moves into the durable root
+#       and opens on a new timeline. Without the file such a start exits instead (a
+#       replica is never promoted by a flag alone).
 #
 # Every decision is a log line prefixed "postgres start:", naming each machine and its
 # position. Progress goes to stdout (information); HOLD, WAIT, FORCED, PARKED, DISK FULL
@@ -228,7 +232,7 @@ stage_tls() {
 # Which machine this is, from the primary param; a replica needs the primary's name (the
 # first peers entry) and the certificates to reach it.
 identify() {
-	pg_role
+	pg_role "$PEERS_CACHE"
 	PRIMARY_ENTRY=""
 	[ ! -s "$PEERS_CACHE" ] || PRIMARY_ENTRY=$(sed -n 1p "$PEERS_CACHE")
 	if pg_is_primary; then
@@ -490,8 +494,10 @@ start_primary() {
 	password=$(app_password)
 	promote=no
 	UPGRADE_FAILED=""
+	PROMOTE_COPY=no
 	# Before any server starts on the data: crash recovery needs room too.
 	pg_disk_check "$PRIMARY_ROOT"
+	take_replica_copy
 
 	upgrade_resume
 	if [ -s "$pgdata/PG_VERSION" ]; then
@@ -517,6 +523,8 @@ start_primary() {
 		: >"$RECOVERING"
 		primary_decide "$pgdata" "$others"
 	fi
+	# A promoted replica's copy always opens on a new timeline, whoever was asked.
+	[ "$PROMOTE_COPY" = no ] || [ ! -s "$pgdata/PG_VERSION" ] || promote=yes
 
 	if [ ! -s "$pgdata/PG_VERSION" ]; then
 		pg_bin_for "$PG_MAJOR"

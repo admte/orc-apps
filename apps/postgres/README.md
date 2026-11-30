@@ -12,7 +12,7 @@ upgrades the data in place.
   database, default `admin`
 - `max_connections` (optional): most client connections at once, default `100`
 - `primary` (optional): `true` on the machine that takes the writes, `false` on a replica;
-  default `true`
+  required when `peers` names more than one machine, and a single machine is the primary
 - `peers` (optional): host name of every machine of the database, one per line, the primary
   first; a replica copies from the first line, and needs the list
 - `ca` (optional): PEM chain of the CA that issued the certificates below; required for replicas
