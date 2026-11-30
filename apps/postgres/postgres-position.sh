@@ -207,7 +207,7 @@ pg_contains() {
 # The application_name this machine connects under, which the primary shows for each
 # replica in pg_stat_replication: the machine's host name.
 pg_app_name() {
-	hostname 2>/dev/null | tr -c 'A-Za-z0-9._-\n' '_' || echo "$CLUSTER_NAME"
+	hostname 2>/dev/null | tr -c 'A-Za-z0-9._\n-' '_' || echo "$CLUSTER_NAME"
 }
 
 # verify-full: the primary's certificate has to be issued by the configured CA and carry
