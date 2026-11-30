@@ -160,6 +160,7 @@ pg_init() {
 	UPGRADED_FROM_SETTING=orc_postgres.upgraded_from
 	# One-shot operator files.
 	FORCE_START="$APP_ROOT/force-start"
+	PROMOTE_REPLICA="$APP_ROOT/promote-replica"
 	RELEASE_PARKED="$APP_ROOT/release-parked"
 
 	# PostgreSQL's cluster_name, shown in its process titles. A fixed label: the machines
@@ -244,18 +245,49 @@ pg_running() {
 
 # --- Which machine this is ---------------------------------------------------------------
 #
-# The primary param says it: "true" (the default) makes this machine the primary, which
-# needs nothing else to run alone; "false" makes it a replica of the first peers entry.
-# By convention the peers list names the primary first, then every replica.
+# The primary param says it: "true" makes this machine the primary, "false" a replica of
+# the first peers entry. By convention the peers list names the primary first, then every
+# replica. Left out, the machine is the primary only when the peers list names at most
+# one machine, so a single machine needs nothing; with several machines listed it exits
+# rather than guess, because two primaries would each take writes the other never sees.
 
-# Sets PG_ROLE (primary or replica) from the primary param; exits on anything but true
-# or false.
+# Sets PG_ROLE (primary or replica) from the primary param and the peers list in file $1;
+# exits on anything but true or false, and on a missing value with several machines.
 pg_role() {
-	case "${PRIMARY:-true}" in
+	case "$PRIMARY" in
 	true) PG_ROLE=primary ;;
 	false) PG_ROLE=replica ;;
+	'')
+		n=0
+		[ ! -s "$1" ] || n=$(grep -c . "$1" || true)
+		[ "$n" -le 1 ] ||
+			pg_fail "this cluster has several machines (peers) but this machine was not told whether it is the primary; give --primary=true or --primary=false"
+		PG_ROLE=primary
+		;;
 	*) pg_fail "primary must be true or false, got '$PRIMARY'" ;;
 	esac
+}
+
+# This machine was started as the primary but holds a replica's copy: it was a replica, or
+# the flag is wrong. A copy may lag the real primary, so taking writes on it would fork
+# the database; it is never promoted unless asked for with PROMOTE_REPLICA. Asked for,
+# the copy moves into the durable root and opens on a new timeline (the start phase sets promote=yes on PROMOTE_COPY).
+take_replica_copy() {
+	[ -s "$REPLICA_PGDATA/PG_VERSION" ] || return 0
+	if [ ! -e "$PROMOTE_REPLICA" ]; then
+		pg_fail "this machine was started as the primary but holds a replica's copy of the database ($REPLICA_PGDATA), which it does not promote on its own: the copy may be behind the real primary. If this machine should be a replica, start it with --primary=false. To make this copy the primary's data, deliberately: touch $PROMOTE_REPLICA and restart the app"
+	fi
+	if [ -s "$PRIMARY_PGDATA/PG_VERSION" ] || { [ -d "$PRIMARY_PGDATA" ] && [ -n "$(ls -A "$PRIMARY_PGDATA")" ]; }; then
+		pg_fail "$PROMOTE_REPLICA asks to promote the replica's copy ($REPLICA_PGDATA), but $PRIMARY_PGDATA already holds files; move one of the two away by hand, then restart the app"
+	fi
+	# The copy is checked against the other machines like any data this machine did not
+	# open itself.
+	rm -f "$PROMOTE_REPLICA" "$PARKED" "$PRIMARY_OPEN"
+	rm -rf "$PRIMARY_PGDATA"
+	mv "$REPLICA_PGDATA" "$PRIMARY_PGDATA"
+	rm -f "$PRIMARY_PGDATA/standby.signal" "$PRIMARY_PGDATA/conf.d/orc-standby.conf"
+	PROMOTE_COPY=yes
+	pg_warn "PROMOTED by $PROMOTE_REPLICA: the replica's copy is now this primary's data, opening on a new timeline"
 }
 
 # The entries of the peers list in file $1 after the first, one per line: on the primary,

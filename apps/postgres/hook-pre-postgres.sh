@@ -17,7 +17,7 @@ set -eu
 #
 # Only the primary keeps anything in the durable root. A replica's root is empty, so it
 # has nothing to make consistent, and a primary whose postmaster is down is already at
-# rest. --primary is the app's primary param, as the start phase is given it. A non-zero exit here skips the capture, so it is reserved for a checkpoint that
+# rest. --primary is the app's primary param, as the start phase is given it, when set. A non-zero exit here skips the capture, so it is reserved for a checkpoint that
 # was asked for and refused.
 #
 # The hook runs on every capture, every few minutes, so its ordinary outcomes are not
@@ -31,14 +31,18 @@ PG_PHASE=hook_pre
 PG_FLAGS="primary $PG_LOCAL_FLAGS"
 pg_parse_args "$@"
 pg_init
-pg_role
 CHECKPOINT_AFTER_MB=64
 
-# A replica keeps nothing durable here.
-if ! pg_is_primary; then
+# A replica keeps nothing durable here. Without --primary the checks below decide alone:
+# they act only on a primary's cluster that is running, which a replica never has.
+case "$PRIMARY" in
+false)
 	sync
 	exit 0
-fi
+	;;
+true | '') ;;
+*) pg_fail "primary must be true or false, got '$PRIMARY'" ;;
+esac
 
 # While the primary decides whether another machine holds newer data, or copies from one,
 # its durable root is not the database's yet: a capture now could become a restore point
