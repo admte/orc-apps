@@ -1,6 +1,6 @@
 #!/bin/sh
-# Drives the app's machine identity, slot naming, disk reserve and upgrade-relation logic
-# with stub inputs: certificates made by openssl, a faked free-space reading. Needs no
+# Drives the app's role param, disk reserve and upgrade-relation logic with stub inputs
+# (a faked free-space reading, a faked primary). Needs no
 # PostgreSQL, no root and no network.
 #
 # usage: sh unit-stub-test.sh <directory holding the app's scripts>
@@ -25,55 +25,17 @@ PG_PHASE=test
 OPT_APP_ROOT="$T/root"
 pg_init
 
-cert() { # file, subjectAltName
-	openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=x" -addext "subjectAltName=$2" \
-		-keyout "$T/key.pem" -out "$1" >/dev/null 2>&1
-}
-
-printf 'db-1.shop.internal\ndb-2.shop.internal\ndb-3.shop.internal\n' >"$T/peers"
-cert "$T/c2.pem" "DNS:db-2.shop.internal,DNS:db.shop.internal,DNS:maindb-2.shop.internal"
-cert "$T/c1.pem" "DNS:db.shop.internal,DNS:db-1.shop.internal"
-cert "$T/spread.pem" "DNS:db.shop.internal"
-cert "$T/two.pem" "DNS:db-1.shop.internal,DNS:db-2.shop.internal"
-cert "$T/wild.pem" "DNS:db.shop.example,DNS:*.db.shop.example"
-cert "$T/ip.pem" "IP:127.0.0.2"
-cert "$T/upper.pem" "DNS:DB-3.Shop.Internal"
-
-pg_identify "$T/peers" "$T/c2.pem"
-check "a replica finds itself by its certificate" [ "$PG_ROLE:$SELF_ENTRY:$PRIMARY_ENTRY" = "replica:db-2.shop.internal:db-1.shop.internal" ]
-pg_identify "$T/peers" "$T/c1.pem"
-check "the first entry is the primary" [ "$PG_ROLE:$SELF_ENTRY" = "primary:db-1.shop.internal" ]
-check "the primary's others are the rest of the list" [ "$(pg_other_entries "$T/peers" | tr '\n' ' ')" = "db-2.shop.internal db-3.shop.internal " ]
-pg_identify "$T/peers" "$T/upper.pem"
-check "names compare without case" [ "$PG_ROLE:$SELF_ENTRY" = "replica:db-3.shop.internal" ]
-if pg_identify "$T/peers" "$T/spread.pem"; then bad "a certificate naming no entry is refused"; else
-	check "a certificate naming no entry is refused, naming both lists" sh -c 'case "$1" in *"names none"*"db.shop.internal"*"db-1.shop.internal db-2"*) exit 0 ;; esac; exit 1' _ "$IDENTITY_ERROR"
-fi
-if pg_identify "$T/peers" "$T/two.pem"; then bad "a certificate naming two entries is refused"; else
-	check "a certificate naming two entries is refused" sh -c 'case "$1" in *"names 2 of"*) exit 0 ;; esac; exit 1' _ "$IDENTITY_ERROR"
-fi
-printf 'db-1.db.shop.example\ndb-2.db.shop.example\n' >"$T/peers.public"
-if pg_identify "$T/peers.public" "$T/wild.pem"; then bad "a wildcard name matches no entry"; else ok "a wildcard name matches no entry"; fi
-if pg_identify "$T/peers" ""; then bad "no certificate and a list is refused"; else
-	check "no certificate and a list is refused" sh -c 'case "$1" in *"Certificate names: none"*) exit 0 ;; esac; exit 1' _ "$IDENTITY_ERROR"
-fi
-: >"$T/empty"
-pg_identify "$T/empty" ""
-check "no peers list: the primary" [ "$PG_ROLE:$SELF_ENTRY" = "primary:" ]
-printf '127.0.0.1:5501\n127.0.0.2:5502\n' >"$T/peers.ip"
-pg_identify "$T/peers.ip" "$T/ip.pem"
-check "an IP name and an entry with a port" [ "$PG_ROLE:$SELF_ENTRY:$PRIMARY_ENTRY" = "replica:127.0.0.2:5502:127.0.0.1:5501" ]
-printf 'db-1.shop.internal.\ndb-2.shop.internal.\n' >"$T/peers.dot"
-pg_identify "$T/peers.dot" "$T/c2.pem"
-check "a final dot is ignored" [ "$PG_ROLE:$SELF_ENTRY" = "replica:db-2.shop.internal." ]
-
-check "slot name of an entry" [ "$(pg_slot_name db-2.shop.internal)" = db_2_shop_internal ]
-check "slot name of an entry with a port" [ "$(pg_slot_name 127.0.0.2:5502)" = 127_0_0_2_5502 ]
-long1=$(pg_slot_name "postgres-database-with-a-long-name-2.some-project.some-org.internal")
-long2=$(pg_slot_name "postgres-database-with-a-long-name-3.some-project.some-org.internal")
-check "a long slot name fits 63 characters" [ "${#long1}" -le 63 ]
-check "two long slot names stay apart" [ "$long1" != "$long2" ]
-check "a slot name holds only a-z 0-9 _" sh -c 'case "$1" in *[!a-z0-9_]*) exit 1 ;; esac' _ "$long1"
+PRIMARY=; pg_role
+check "no primary param: the primary" [ "$PG_ROLE" = primary ]
+PRIMARY=true; pg_role
+check "primary=true: the primary" [ "$PG_ROLE" = primary ]
+PRIMARY=false; pg_role
+check "primary=false: a replica" [ "$PG_ROLE" = replica ]
+out=$( (PRIMARY=yes; pg_role) 2>&1); rc=$?
+check "any other value exits non-zero, naming it" [ "$rc" -ne 0 ] && echo "$out" | grep -q "primary must be true or false, got 'yes'"
+printf 'db-1.shop.internal\ndb-2.shop.internal\n\ndb-3.shop.internal\n' >"$T/peers"
+check "the primary's others are the entries after the first" [ "$(pg_other_entries "$T/peers" | tr '\n' ' ')" = "db-2.shop.internal db-3.shop.internal " ]
+check "no peers list: no others" [ -z "$(pg_other_entries "$T/none")" ]
 
 # --- disk reserve ----------------------------------------------------------------------
 mkdir -p "$PRIMARY_ROOT"
@@ -140,10 +102,16 @@ out=$(sh "$APP/start-postgres.sh" --app-root="$T/s" --os-user="$(id -un)" 2>&1);
 check "start without --version or a cluster is a usage error (exit 2)" [ "$rc" -eq 2 ]
 out=$(sh "$APP/start-postgres.sh" --version=99 --app-root="$T/s" --os-user="$(id -un)" 2>&1); rc=$?
 check "start with the major not installed exits 1 instead of holding" [ "$rc" -eq 1 ]
+out=$(sh "$APP/start-postgres.sh" --version=99 --primary=false --peers=db-1 --app-root="$T/s" --os-user="$(id -un)" 2>&1); rc=$?
+check "start takes --primary and --peers (exits 1 on the missing major, not 2)" [ "$rc" -eq 1 ]
 out=$(sh "$APP/start-postgres.sh" --version=19 --slot=1 2>&1); rc=$?
 check "start refuses a removed flag" [ "$rc" -eq 2 ]
 out=$(sh "$APP/hook-pre-postgres.sh" --app-root="$T/h" 2>&1); rc=$?
-check "the capture hook runs with no role recorded and no major" [ "$rc" -eq 0 ]
+check "the capture hook runs with no flags and no major" [ "$rc" -eq 0 ]
+out=$(sh "$APP/hook-pre-postgres.sh" --primary=false --app-root="$T/h" 2>&1); rc=$?
+check "the capture hook on a replica has nothing to do" [ "$rc" -eq 0 ]
+out=$(sh "$APP/hook-pre-postgres.sh" --primary=maybe --app-root="$T/h" 2>&1); rc=$?
+check "the capture hook refuses a bad primary value" [ "$rc" -ne 0 ]
 mkdir -p "$T/p/state"; : >"$T/p/state/disk-full"
 out=$(sh "$APP/probe-postgres.sh" --app-root="$T/p" --socket-dir="$T/p" 2>&1); rc=$?
 check "the probe is unready on a full disk" [ "$rc" -eq 1 ]
