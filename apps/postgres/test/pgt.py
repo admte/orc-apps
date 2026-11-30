@@ -1161,8 +1161,200 @@ def diskfull(grow_to='20', burst='300000', hold='60', cap='1500'):
     return record(res)
 
 
+def heap_load(rows=3_000_000, pad=2000):
+    """Fills table data with no WAL: one INSERT into an UNLOGGED table, so the heap meets ENOSPC
+    before pg_wal needs a new segment and PostgreSQL does not panic."""
+    # The table is created in its own transaction (a failed INSERT in the same one would drop it and
+    # give the space back) and without autovacuum (which would truncate the aborted pages).
+    mk = "CREATE UNLOGGED TABLE IF NOT EXISTS pgt_fill(id bigint, pad text) WITH (autovacuum_enabled = false)"
+    sql = f"INSERT INTO pgt_fill SELECT g, repeat(md5(g::text),{pad // 32}) FROM generate_series(1,{rows}) g"
+    code, out = csh(f'systemd-run --unit {unit("heap")} --setenv=PGPASSWORD="$(cat {D}/pw)" '
+                    f'--property=StandardOutput=file:{D}/heap.log --property=StandardError=file:{D}/heap.log '
+                    f'psql -X "host={HOST} user=admin dbname=app sslmode=require" -c "{mk}" -c "{sql}"')
+    assert code == 0, out
+
+
+PROBE_CMD = ('p=$(' + PROBE_FIND + '); cd $(dirname $p) && ./probe-postgres.sh >/dev/null 2>&1; echo "probe=$?"; '
+             'df -Pk /var/lib/orc-postgres/primary | awk \'NR==2{print "fs_kb="$2" free_kb="$4}\'; '
+             'echo "nrestarts=$(systemctl show postgres -p NRestarts --value)"; ls /var/lib/orc-postgres/state | tr "\\n" " "')
+
+
+def walwarm(mb='1500'):
+    """Logged filler of MB megabytes, then two checkpoints: pg_wal reaches its steady size and holds
+    recycled segments, so later WAL needs no new space (the state of a primary that has run a while)."""
+    rows = int(mb) * 1024 * 1024 // 2100
+    code, out = csh(f'PGPASSWORD="$(cat {D}/pw)" timeout 40 psql -X -q "host={HOST} user=admin dbname=app sslmode=require" '
+                    f'-c "create table if not exists pgt_warm(id bigint, pad text)"', timeout=45)
+    csh(f'systemd-run --unit {unit("warm")} --setenv=PGPASSWORD="$(cat {D}/pw)" '
+        f'--property=StandardOutput=file:{D}/warm.log --property=StandardError=file:{D}/warm.log '
+        f'psql -X "host={HOST} user=admin dbname=app sslmode=require" '
+        f'-c "insert into pgt_warm select g, repeat(md5(g::text),62) from generate_series(1,{rows}) g" -c checkpoint -c checkpoint')
+    wait(lambda: csh(f'systemctl is-active {unit("warm")} >/dev/null || echo done')[1].strip() == 'done', 1800, 10, 'warm')
+    say(csh(f'cat {D}/warm.log; systemctl reset-failed {unit("warm")} 2>/dev/null')[1].strip())
+    say(ssh(1, 'du -sh /var/lib/orc-postgres/primary/pgdata/pg_wal; df -h /var/lib/orc-postgres/primary | tail -1')[1].strip())
+
+
+def fillheap(grow_to='8', leave_mb='700', hold_max='420', cap='1500', pause='0'):
+    """Fill the primary's App-data volume with TABLE data under writes (no WAL, no PANIC): the
+    server keeps running while new connections fail. Expect the probe unready within seconds of
+    free < half the reserve, a node warning app_data_nearly_full ~2 min after free <= min(15 %,
+    10 GiB), then a grow (slot 1 first) brings writes back with 0 acked rows lost.
+    leave_mb: what fallocate leaves free before the table insert (sets the threshold crossing)."""
+    import threading
+    n0 = slot_node(1)
+    multi = len([n for n in nodes() if not n.get('baking')]) > 1
+    own = f"{POOL}-1.{PROJ}.internal"
+    sum0 = checksum()
+    tag = f'fh-{int(time.time())}'
+    samples = []
+    stop = threading.Event()
+    t0 = time.time()
+
+    def sampler():
+        while not stop.is_set():
+            row = {'t': round(time.time() - t0, 1)}
+            try:
+                n = api('GET', f"/api/nodes/{n0['id']}")
+                row['warnings'] = n.get('warnings')
+                row['state'] = n.get('state')
+                code, out = nexec(n0['id'], PROBE_CMD, timeout=15)
+                row['node'] = ' '.join(out.split())
+            except Exception as e:  # noqa: BLE001
+                row['err'] = str(e)[:120]
+            samples.append(row)
+            print(ts(), json.dumps(row)[:400], flush=True)
+            stop.wait(5)
+    wstart(tag)
+    time.sleep(10)
+    th = threading.Thread(target=sampler, daemon=True)
+    th.start()
+    if pause == '1':
+        # the writer's WAL would otherwise need a new segment while the bulk fill holds the volume at 0
+        # and PANIC first; paused, its next INSERT meets the full volume as a table extension
+        csh(f'systemctl kill -s SIGSTOP {unit("w-" + tag)}')
+        say('writer paused')
+    code, out = nexec(n0['id'], f"avail=$(df -B1 --output=avail /var/lib/orc-postgres/primary | tail -1); "
+                                f"fallocate -l $((avail - {int(leave_mb)}*1024*1024)) {FILL2}; df -h /var/lib/orc-postgres/primary | tail -1")
+    t_cross = time.time()
+    say('fallocate to', leave_mb, 'MB free', code, out.strip())
+    heap_load()
+    t_heap = time.time()
+    # the bulk INSERT stops with up to tens of MB left (it extends in chunks): fill the rest in
+    # 200 KB steps until a step fails, so the server meets ENOSPC on table data, not on WAL
+    wait(lambda: csh(f'systemctl is-active {unit("heap")} >/dev/null || echo done')[1].strip() == 'done', 600, 3, 'bulk fill')
+    csh(f'systemctl reset-failed {unit("heap")} 2>/dev/null; '
+        f'systemd-run --unit {unit("heap2")} --setenv=PGPASSWORD="$(cat {D}/pw)" '
+        f'--property=StandardOutput=file:{D}/heap2.log --property=StandardError=file:{D}/heap2.log '
+        f'sh -c \'for i in $(seq 1 3000); do psql -X -q "host={HOST} user=admin dbname=app sslmode=require" '
+        f'-c "insert into pgt_fill select g, repeat(md5(g::text),62) from generate_series(1,100) g" || exit 0; done\'')
+    if pause == '1':
+        wait(lambda: csh(f'systemctl is-active {unit("heap2")} >/dev/null || echo done')[1].strip() == 'done', 600, 3, 'step fill')
+        say('volume after the fill', ssh(1, 'df -k --output=avail /var/lib/orc-postgres/primary | tail -1')[1].strip(), 'KB')
+        csh(f'systemctl kill -s SIGCONT {unit("w-" + tag)}')
+        say('writer resumed')
+    try:
+        wait_down(tag, 900)
+    except TimeoutError:
+        say('writer never failed')
+    t_down = time.time()
+    say('writer down', round(t_down - t_heap, 1), 's after the heap load began')
+    # the state while full: new connections, reads/writes on existing local socket, endpoint
+    time.sleep(10)
+    pw = f'PGPASSWORD="$(cat {D}/pw)"'
+    st = {'new_conn_slot_name': csh(f'{pw} psql -X -tAc "select count(*) from ledger" '
+                                    f'"host={own} user=admin dbname=app sslmode=require connect_timeout=5" 2>&1')[1].strip()[-200:],
+          'local_read': nexec(n0['id'], 'sudo -u postgres psql -X -d app -tAc "select count(*) from ledger" '
+                                          '-h /var/run/postgresql')[1].strip()[-200:],
+          'resolve': csh(f'getent ahostsv4 {HOST} | head -1')[1].strip(),
+          'heap_log': csh(f'cat {D}/heap.log')[1].strip()[-300:]}
+    say('while full', json.dumps(st))
+
+    def warned():
+        return any('app_data' in json.dumps(r.get('warnings') or '') or 'nearly full' in json.dumps(r.get('warnings') or '')
+                   for r in samples[-3:])
+    try:
+        wait(warned, int(hold_max), 5, 'app_data_nearly_full warning')
+    except TimeoutError:
+        say('no warning within', hold_max, 's')
+    t_warn_seen = time.time()
+    csh(f'systemctl stop {unit("heap")} {unit("heap2")}; systemctl reset-failed {unit("heap")} {unit("heap2")} 2>/dev/null; true')
+    st['writer_events'] = ev(tag)[-4:]
+    st['node_logs'] = [l for l in node_logs(n0['id'], f'{int(time.time() - t0) + 30}s',
+                                            ['No space', 'PANIC', 'DISK FULL', 'READ-ONLY', 'endpoint is now', 'nearly full',
+                                             'could not write init file', 'hook_pre', 'app_data'], secs=25)
+                       if 'CREATE TABLE' not in l]
+    seen = []
+
+    def slots():
+        last = None
+        while not stop.is_set():
+            try:
+                m = slot_map()
+                if m != last:
+                    seen.append((round(time.time() - t_grow, 1), m))
+                    last = m
+            except Exception:  # noqa: BLE001
+                pass
+            stop.wait(5)
+    t_grow = time.time()
+    r = put_pool({'app_data_gib': int(grow_to)})
+    say('app_data_gib ->', grow_to, 'version', r.get('version'))
+    th2 = threading.Thread(target=slots, daemon=True)
+    th2.start()
+    up = True
+    try:
+        wait(lambda: writer_state(tag) == 'up', int(cap), 5, 'writes back')
+    except TimeoutError as e:
+        up = False
+        say(e)
+    t_up = time.time()
+    settle_err = None
+    if multi and up:
+        try:
+            wait(lambda: len(seen) and all(':' in v and v.endswith(':online') for v in seen[-1][1].values())
+                 and len(seen[-1][1]) == 3 and {v.split(':')[0] for v in seen[-1][1].values()}.isdisjoint(
+                     {v.split(':')[0] for v in seen[0][1].values()}) and all_streaming(3), int(cap), 10, 'roll done')
+        except TimeoutError as e:
+            settle_err = str(e)
+    t_done = time.time()
+    stop.set()
+    time.sleep(10)
+    wstop(tag)
+    v = verify(tag)
+    sum1 = checksum()
+    # derived timings, all relative to t0
+    def first(pred):
+        for r in samples:
+            if pred(r):
+                return r['t']
+        return None
+    thr_kb = None
+    probe_unready_t = first(lambda r: 'probe=1' in r.get('node', ''))
+    below_half_t = first(lambda r: 'free_kb=' in r.get('node', '') and
+                         int(r['node'].split('free_kb=')[1].split()[0]) < int(r['node'].split('fs_kb=')[1].split()[0]) // 100)
+    warn_t = first(lambda r: 'nearly full' in json.dumps(r.get('warnings') or '') or 'app_data' in json.dumps(r.get('warnings') or ''))
+    warn_text = next((r['warnings'] for r in samples if r.get('warnings')), None)
+    order = []
+    for t, m in seen[1:]:
+        for s_, val in m.items():
+            if s_ not in order and val.split(':')[0] != dict(seen[0][1]).get(s_, '').split(':')[0]:
+                order.append(s_)
+    res = {'scenario': f'table-data-first full disk ({"3" if multi else "1"} node)', 'rpo_rows': v['lost_acked'],
+           'acked': v['acked'], 'outages': v['outages'], 'rto_s': rto_max(v),
+           'cross_15pct_t': round(t_cross - t0, 1), 'heap_load_t': round(t_heap - t0, 1), 'writer_down_t': round(t_down - t0, 1),
+           'below_half_reserve_t': below_half_t, 'probe_unready_t': probe_unready_t, 'warning_t': warn_t,
+           'warning_after_cross_s': warn_t and round(warn_t - (t_cross - t0), 1), 'warning_text': warn_text,
+           'while_full': st, 'grow_t': round(t_grow - t0, 1), 'grow_to_writes_s': round(t_up - t_grow, 1),
+           'grow_to_settled_s': round(t_done - t_grow, 1), 'settle_error': settle_err, 'roll_order': order,
+           'slot_timeline': seen, 'recovered': up, 'dataset_intact': sum0 == sum1,
+           'samples': samples[::2]}
+    res['pass'] = bool(up and v['lost_acked'] == 0 and sum0 == sum1 and probe_unready_t is not None and warn_t is not None
+                       and (not multi or (order[:1] == [1] and not settle_err)))
+    return record(res)
+
+
 SCENARIOS = {'lag', 's9', 's1', 's2agent', 's2reboot', 's3', 's4', 's5', 's6', 's7', 's15', 's17', 's18', 's19',
-             'upgrade', 'downgrade', 's5off', 'check', 's2rep', 'diskfull'}
+             'upgrade', 'downgrade', 's5off', 'check', 's2rep', 'diskfull', 'fillheap', 'walwarm'}
 
 
 def main():
