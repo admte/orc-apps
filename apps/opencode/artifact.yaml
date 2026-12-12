@@ -1,0 +1,63 @@
+artifactType: application/vnd.orc8r.app.v2
+annotations:
+  org.opencontainers.image.title: opencode
+  org.opencontainers.image.description: OpenCode coding agent, using your OpenAI-compatible server (such as vLLM) as its model provider
+  org.opencontainers.image.source: https://github.com/anomalyco/opencode
+config:
+  params:
+    type: object
+    required: [base_url, model]
+    x-ui-order: [base_url, model, api_key]
+    properties:
+      base_url:
+        type: string
+        title: Server URL
+        description: OpenAI-compatible API of the model server OpenCode sends its requests to, including /v1; for vLLM, the address of `vllm serve` followed by /v1
+        placeholder: http://vllm.example.internal:8000/v1
+      model:
+        type: string
+        title: Model
+        description: Model name as the server serves it and lists it under /v1/models; for vLLM, the --served-model-name or the model path given to `vllm serve`
+        placeholder: Qwen/Qwen3-Coder-30B-A3B-Instruct
+      api_key:
+        type: string
+        title: API key
+        description: Key the server expects as a bearer token (vLLM's --api-key); leave empty when the server needs none
+        sensitive: true
+        lifetime: startup
+  versions:
+    source: github_releases
+    url: https://github.com/anomalyco/opencode
+    filter:
+      prerelease: false
+      # The repository also tags other products (cli-rs-v…, process-daemon-v…).
+      # 2.2.0 is the first release that publishes SHA256SUMS, which install
+      # requires. `v?` because the server strips the tag's leading v first.
+      pattern: '^v?(?P<version>(2\.([2-9]|[1-9][0-9]+)|([3-9]|[1-9][0-9]+)\.[0-9]+)\.[0-9]+)$'
+      limit: 30
+  # Each release installs into its own directory, so install and uninstall both
+  # name the version they act on. Without a version (the `default` tag) install
+  # takes the latest stable release.
+  install:
+    timeout: 1200s
+    command:
+      unix: ["./install-opencode.sh", "--version=${version}"]
+  # Writes OpenCode's system configuration for the server. It runs here and not
+  # in install, so a pool image baked from install carries no API key; the key
+  # reaches the script only as the path of its file.
+  start:
+    command:
+      unix: ["./start-opencode.sh", "--base-url=${base_url}", "--model=${model}",
+             "--api-key-file=${api_key_file}"]
+  uninstall:
+    command:
+      unix: ["./uninstall-opencode.sh", "--version=${version}"]
+files:
+  - install-opencode.sh
+  - start-opencode.sh
+  - uninstall-opencode.sh
+platforms:
+  - os: linux
+    arch: amd64
+  - os: linux
+    arch: arm64
