@@ -1,0 +1,120 @@
+artifactType: application/vnd.orc8r.app.v2
+annotations:
+  org.opencontainers.image.title: stalwart
+  org.opencontainers.image.description: Stalwart mail server (SMTP, IMAP, JMAP, CalDAV, CardDAV).
+  org.opencontainers.image.source: https://stalw.art
+config:
+  # The version is the Stalwart server release. 1.x changed the storage layout, so only 1.x
+  # releases are offered.
+  versions:
+    source: github_releases
+    url: https://github.com/stalwartlabs/stalwart
+    filter:
+      prerelease: false
+      pattern: '^v?1\.[0-9]+\.[0-9]+$'
+      limit: 10
+  # Moves by hand, one patch release behind the newest, so a fresh release has been out a
+  # while before new machines get it.
+  default_version: "1.2.4"
+  params:
+    type: object
+    required: [domain, admin_password]
+    x-ui-order: [domain, admin_password]
+    properties:
+      # Both are read once, on the first start of an empty server, to create the mail domain
+      # and its first administrator. Every later change (more domains, accounts, the
+      # outgoing relay, spam settings) is made in the server's web admin and kept in its
+      # data, so changing these afterwards has no effect.
+      domain:
+        type: string
+        title: Mail domain
+        description: Domain the server receives mail for, for example example.com. Its first administrator is admin@ this domain.
+        placeholder: example.com
+      admin_password:
+        type: string
+        title: Administrator password
+        description: Initial password of admin@ the mail domain, who signs in to the web admin. Change it and enrol two-factor sign-in there after the first sign-in.
+        sensitive: true
+        lifetime: startup
+      # The certificate every TLS listener presents. Its first DNS name is the server's
+      # host name (SMTP greeting, web admin address). Without one the app generates a
+      # self-signed pair for the machine's host name.
+      server_cert:
+        type: string
+        title: Server certificate
+        description: PEM certificate for the server's host name
+        contentMediaType: application/x-pem-file
+        x-source:
+          kind: tls.cert
+          params:
+            purpose: server_tls
+      server_key:
+        type: string
+        sensitive: true
+        title: Server key
+        description: PEM private key for the server certificate
+        contentMediaType: application/x-pem-file
+        x-source:
+          kind: tls.key
+          params:
+            pair: server_cert
+      # Every machine keeps its own database, so only one may serve. A machine told it is
+      # not the first parks instead of starting an empty server beside the real one. Left
+      # out, the machine serves.
+      primary:
+        type: boolean
+        title: This machine serves mail
+        description: "false parks this machine: it starts no mail server. Only one machine may serve, because each keeps its own data; left out, the machine serves"
+        x-source:
+          kind: pool.first
+  # One machine serves everything: the data lives in a single local database.
+  endpoints:
+    smtp:
+      port: 25
+    submissions:
+      port: 465
+    submission:
+      port: 587
+    imaps:
+      port: 993
+    # JMAP, CalDAV, CardDAV, client autoconfiguration and the web admin.
+    https:
+      port: 443
+      protocol: https
+      probe:
+        http: /healthz/ready
+  # The server and its command-line client, unpacked per version, and the account the
+  # server runs as. Nothing here is machine identity or data, so the result is safe to
+  # snapshot into a reusable machine image.
+  install:
+    command: ["./install-stalwart.sh", "--version=${version:-1.2.4}"]
+    timeout: 10m
+  # Applies the app-owned settings (listeners, certificate, host name, console log) to the
+  # data store, creating the domain and administrator on an empty one, then execs the
+  # server. It binds its ports as root and continues as the stalwart account.
+  start:
+    command: ["./start-stalwart.sh", "--version=${version:-1.2.4}", "--primary=${primary}",
+              "--domain=${domain}",
+              "--admin-password-file=${admin_password_file}",
+              "--server-cert-file=${server_cert_file}", "--server-key-file=${server_key_file}"]
+    service: stalwart
+    restart: on-failure
+  stop:
+    signal: SIGTERM
+    timeout: 30s
+    grace: 60s
+  # Mail, accounts and every setting live in one RocksDB directory, messages included. A
+  # restore point is a point-in-time copy of the volume, which RocksDB recovers from like
+  # a crash, so no quiesce hook is needed.
+  persist:
+    paths:
+      - /var/lib/orc-stalwart/data
+  footprint_gb: 1
+files:
+  - install-stalwart.sh
+  - start-stalwart.sh
+platforms:
+  - os: linux
+    arch: amd64
+  - os: linux
+    arch: arm64
