@@ -1,0 +1,77 @@
+artifactType: application/vnd.orc8r.app.v2
+annotations:
+  org.opencontainers.image.title: openhands
+  org.opencontainers.image.description: OpenHands Agent Canvas, a self-hosted web UI for coding agents, run as a Docker container
+  org.opencontainers.image.source: https://github.com/OpenHands/OpenHands
+config:
+  # No parameters. Agent Canvas takes its LLM (provider, base URL, model, API key)
+  # only from its settings screen, which stores it encrypted in the state volume:
+  # neither its entrypoint nor its agent server reads LLM_* or any other variable
+  # for it at startup. The UI port is the endpoint's own, and the session key is
+  # generated on first start and kept in the state volume. Adding a parameter later
+  # is free; removing one is not.
+  versions:
+    # Releases are tagged vX.Y.Z in OpenHands/OpenHands (Agent Canvas moved there
+    # from OpenHands/agent-canvas); the image is tagged X.Y.Z, without the v.
+    source: github_releases
+    url: https://github.com/OpenHands/OpenHands
+    filter:
+      pattern: '^v?(?P<version>\d+\.\d+\.\d+)$'
+      prerelease: false
+      limit: 30
+  endpoints:
+    ui:
+      # Not 8000, the port the container listens on: that is the vllm app's port,
+      # and both apps may share a machine. The start command below publishes the
+      # container's 8000 on this same number; the two change together.
+      port: 3000
+      # Plain http, which ORC8R refuses to expose publicly. The UI asks for the
+      # session key whoever reaches it: the key is not embedded in the page.
+      protocol: http
+      probe:
+        # Proxied to the agent server, unauthenticated, and only answers once the
+        # whole stack is up — the first start takes a minute or so.
+        http: /alive
+        interval: 15s
+        timeout: 5s
+      # One machine's state: conversations and settings live in its volume.
+      serve: primary
+  # Docker if missing (the same script as the docker app), then the release's
+  # image, about 1.8 GB to download and 7 GB on disk, pinned by the digest
+  # pulled. Nothing here names this machine: the session and encryption keys are
+  # created on first start.
+  install:
+    timeout: 1800s
+    command: ["./install-openhands.sh", "--version=${version}"]
+  # The container in the foreground, so the service supervises it. Agent Canvas
+  # exits non-zero when its agent server stops answering, and on-failure brings it
+  # back. The node, not docker, restores it after a reboot.
+  start:
+    service: openhands
+    restart: on-failure
+    command: ["./start-openhands.sh", "--version=${version}", "--port=3000"]
+  # SIGTERM reaches the container through the docker client; the entrypoint stops
+  # its three services. Conversations are persisted as they happen, so there is
+  # nothing to drain.
+  stop:
+    grace: 30s
+  # Removes the container if it outlived the docker client, so a stopped app does
+  # not keep answering on its port.
+  stopped:
+    timeout: 20s
+    command: ["./stopped-openhands.sh"]
+  uninstall:
+    timeout: 120s
+    command: ["./uninstall-openhands.sh", "--version=${version}"]
+files:
+  - install-docker.sh
+  - install-openhands.sh
+  - start-openhands.sh
+  - stopped-openhands.sh
+  - uninstall-openhands.sh
+platforms:
+  # The image is published for linux/amd64 and linux/arm64.
+  - os: linux
+    arch: amd64
+  - os: linux
+    arch: arm64
